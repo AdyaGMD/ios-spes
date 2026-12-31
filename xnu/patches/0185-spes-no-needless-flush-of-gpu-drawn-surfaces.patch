@@ -1,0 +1,89 @@
+spes: surfaces their maker draws with the GPU leave the cache only when locked for writing (6 MB, 3.5 ms a submission in games)
+
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 32d31f6..fc5eac4 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -236,6 +236,8 @@ static struct {
+ 	uint32_t submissions, commands, buffers, surfaces, waits, over;
+ 	uint32_t made, given_again;             /* buffers of their own made for programs, and of those kept ones given again */
+ 	uint64_t making;                        /* ... and the time it took to make the others */
++	uint32_t firstPush, seedPush, timePush; /* surfaces looked at: new, locked for writing since, 50 ms on */
++	uint64_t hostFlushed;                   /* of `flushed`, programs' own pages */
+ } gGPUStat;
+ 
+ /* Wait for the 3D core to be done with submission `fence`; with the lock held, which is let go of while waiting. */
+@@ -994,6 +996,9 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
+ 		b->memory = memory;
+ 		b->kernel = (uint8_t *)s->kernelAddress();
+ 		b->surface = s;
++		if (s->creator == proc_selfpid()) {
++			s->ownGPU = true;
++		}
+ 		gGPUStat.surfaces++;
+ 	}
+ 	gGPUStat.taking += mach_absolute_time() - began;
+@@ -1189,14 +1194,28 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 		}
+ 		uint32_t locked = b->surface == NULL ? 0 :
+ 		    *(volatile uint32_t *)((uint8_t *)b->surface->state->getBytesNoCopy() + 0xc);
+-		if (b->surface != NULL && b->pushed != 0 && began - b->pushed < again && locked == b->seed) {
++		/*
++		 * 0185: a surface its own maker gave to the GPU (a game's drawable) goes out only when somebody
++		 * locks it for writing, not also every 50 ms. Its pages are wired, and pmap never clears the
++		 * modified bit of a wired mapping (arm_force_fast_fault), so each look found all of it written:
++		 * 6 MB, 3.5 ms a submission, twice a frame (all59).
++		 */
++		bool again_due = b->surface != NULL && !b->surface->ownGPU && began - b->pushed >= again;
++		if (b->surface != NULL && b->pushed != 0 && !again_due && locked == b->seed) {
+ 			/*
+ 			 * 0183: nobody locked it for writing since. Looking at its pages for that was 3-5 ms of every
+ 			 * submission, with the GPU's lock held, while a game ran (all57).
+ 			 */
+ 			continue;
+ 		}
++		if (b->surface != NULL) {
++			(b->pushed == 0 ? gGPUStat.firstPush : locked != b->seed ? gGPUStat.seedPush : gGPUStat.timePush)++;
++		}
++		uint64_t flushedBefore = gGPUStat.flushed;
+ 		if ((b->surface != NULL || b->host) && pushModified(b->memory, b->size, &gGPUStat.flushed)) {
++			if (b->host) {
++				gGPUStat.hostFlushed += gGPUStat.flushed - flushedBefore;
++			}
+ 			if (b->surface != NULL) {
+ 				b->seed = locked;       /* as it was before the look, so a write during it counts */
+ 				b->pushed = began;
+@@ -1322,6 +1341,8 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 		absolutetime_to_nanoseconds(gGPUStat.making, &making);
+ 		IOLog("RedwoodGPU: buffers: %u made in %llu us each, %u kept ones given again (%llu MB kept)\n", gGPUStat.made,
+ 		    gGPUStat.made ? making / NSEC_PER_USEC / gGPUStat.made : 0, gGPUStat.given_again, fKeptBytes >> 20);
++		IOLog("RedwoodGPU: out of the cache: surfaces %u new, %u locked, %u by time; %llu KB of host pages of %llu KB\n",
++		    gGPUStat.firstPush, gGPUStat.seedPush, gGPUStat.timePush, gGPUStat.hostFlushed >> 10, gGPUStat.flushed >> 10);
+ 		IOLog("RedwoodGPU: %u submissions in %llu ms: %u command buffers and %u buffers named, %llu KB out of the cache "
+ 		    "in %llu us a submission; the GPU worked %llu us on each of %u (%u under 0.1 ms, %u under 0.25, %u under 0.5, "
+ 		    "%u under 1, %u under 2, %u under 4, %u longer; %llu ms in all); %u waits of %llu us, %u over before they "
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 9b0dcf3..60fd44e 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -380,6 +380,7 @@ sweet_surface_alloc(void)
+ 	}
+ 	s->externalBase = 0;
+ 	s->scanoutSlot = -1;
++	s->creator = proc_selfpid();
+ 	s->state = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryKernelUserShared, page_size, page_size);
+ 	if (s->state == NULL) {
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 3e66824..6fdc17b 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -47,6 +47,8 @@ public:
+ 	uint32_t                  drawn;        /* the GPU's last submission naming the pixels (0: none; RedwoodGPU.cpp) */
+ 	uint64_t                  scanoutPhys;  /* contiguous below 4 GiB: the MDP can scan it directly (0: no) */
+ 	int                       scanoutSlot;  /* its slot of the scanout pool, or -1 */
++	int                       creator;      /* pid that made it */
++	bool                      ownGPU;       /* its maker handed it to the GPU itself: it draws there, not here (0185) */
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
