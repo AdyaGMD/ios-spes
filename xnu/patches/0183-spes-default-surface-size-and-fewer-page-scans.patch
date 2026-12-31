@@ -1,0 +1,44 @@
+spes: the default surface keeps the panel's size (CoreAnimation drew into the boot log's memory); no page scan for surfaces nobody locked
+
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 819ce48..32d31f6 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -1187,7 +1187,20 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 			 */
+ 			continue;
+ 		}
++		uint32_t locked = b->surface == NULL ? 0 :
++		    *(volatile uint32_t *)((uint8_t *)b->surface->state->getBytesNoCopy() + 0xc);
++		if (b->surface != NULL && b->pushed != 0 && began - b->pushed < again && locked == b->seed) {
++			/*
++			 * 0183: nobody locked it for writing since. Looking at its pages for that was 3-5 ms of every
++			 * submission, with the GPU's lock held, while a game ran (all57).
++			 */
++			continue;
++		}
+ 		if ((b->surface != NULL || b->host) && pushModified(b->memory, b->size, &gGPUStat.flushed)) {
++			if (b->surface != NULL) {
++				b->seed = locked;       /* as it was before the look, so a write during it counts */
++				b->pushed = began;
++			}
+ 			continue;                       /* only the pages written since the last push */
+ 		}
+ 		if (b->surface != NULL) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 2166290..cafa218 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -330,7 +330,11 @@ AppleCLCD::start(IOService *provider)
+ 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+-	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
++	/*
++	 * 0183: the panel's own size, never iOS's: CoreAnimation takes a default surface of its size as one of its two
++	 * screen buffers, and every other frame was then the boot log's memory (all58).
++	 */
++	fSurface = sweet_surface_create_physical(fPhys, fPanelW, fPanelH, fRowBytes, SWEET_FB_FORMAT_BGRA);
+ 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
+ 	if (fPixels != 0 && fLock != NULL) {
+ 		gShotFB = this;
