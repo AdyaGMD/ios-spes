@@ -15,6 +15,9 @@ on:
       keep_going:
         description: make -k (collect all compile errors in one run)
         default: "true"
+      runner:
+        description: macos-15 (arm64), or macos-15-intel when arm64 machines are short
+        default: macos-15
   push:
     branches: [main]
     paths:
@@ -22,7 +25,7 @@ on:
       - ".github/workflows/xnu.yml"
 
 concurrency:
-  group: xnu-${{ github.ref }}
+  group: xnu-${{ github.ref }}-${{ inputs.runner || 'macos-15' }}
   cancel-in-progress: true
 
 env:
@@ -43,7 +46,7 @@ jobs:
   build:
     # macos-15 has Xcode 15.4 pre-installed and avoids macOS 14 capacity queue limits:
     # its iig matches the xnu-8796 IORPC ABI
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4

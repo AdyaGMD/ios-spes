@@ -1,2 +1,2 @@
 #!/bin/sh
-exec python3 /Users/adya/Documents/iospes/research/mkbootimg/mkbootimg.py "$@"
+exec python3 "$(dirname "$0")/../research/mkbootimg/mkbootimg.py" "$@"
