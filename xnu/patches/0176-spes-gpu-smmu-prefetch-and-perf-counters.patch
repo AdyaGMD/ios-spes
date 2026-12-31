@@ -1,0 +1,109 @@
+spes: SMMU translation prefetch for the GPU, and the core's own performance counters
+
+The live FDT gives this SMMU qcom,actlr = <0 0x3ff 0x30b> (shared TLB, +15 deep prefetch); the kernel never wrote CB ACTLR.
+spesgpu_actlr=N overrides (0: leave it). Every stats period prints what the GPU drew, stalled on and read, and its memory
+read latency (spesgpuperf=0: off), and how contiguous the GPU's pages are.
+
+diff --git a/bsd/dev/spes_gpu_backend.h b/bsd/dev/spes_gpu_backend.h
+index ec79a9a..c1bc845 100644
+--- a/bsd/dev/spes_gpu_backend.h
++++ b/bsd/dev/spes_gpu_backend.h
+@@ -102,6 +102,8 @@ static uint64_t *spes_gpu_leaf(uint64_t address, bool create) {
+  }
+  return sg.tables[index]?&sg.tables[index][(address>>12)&511]:NULL;
+ }
++/* 0176: how much of what is mapped is physically contiguous (would larger SMMU pages help?). */
++static struct { uint64_t address,physical,pages,follow,runs16; uint32_t run; } sg_contig;
+ bool redwood_gpu_map(uint64_t address,uint64_t physical,bool ro) {
+  int owner=spes_gpu_owner(address,4096);
+  if(!redwood_gpu_ready() || owner<0 || (address&4095) || !physical ||
+@@ -110,6 +112,11 @@ bool redwood_gpu_map(uint64_t address,uint64_t physical,bool ro) {
+  if(!leaf || *leaf)return false;
+  *leaf=physical|0xe43ull|(sg.cacheable?4ull:0ull)|(ro?0x80ull:0); /* MAIR0[1]: cached */
+  sg.buffers[owner].unmapped=false;
++ ++sg_contig.pages;
++ if(address==sg_contig.address+4096 && physical==sg_contig.physical+4096){
++  ++sg_contig.follow;if(++sg_contig.run%16==0)++sg_contig.runs16;
++ }else sg_contig.run=1;
++ sg_contig.address=address;sg_contig.physical=physical;
+  to_memory((vm_offset_t)leaf,8);
+  return true;
+ }
+@@ -266,7 +273,52 @@ static void spes_gpu_census(uint64_t address,uint32_t words,unsigned depth){
+   i+=1+n;sgc.words+=n;
+  }
+ }
++/*
++ * 0176: the core's own counters, per stats period: what it drew, what it waited for, and how long a read of memory
++ * took (a6xx.xml; register offsets in dwords). spesgpuperf=0 leaves them alone.
++ */
++static const struct { uint16_t select,counter; uint8_t what; const char *name; } spes_perf[]={
++ {0x8e10,0x4d6,0,"rb-busy"},{0x8e11,0x4d8,29,"3d-px"},{0x8e12,0x4da,28,"2d-px"},{0x8e13,0x4dc,44,"rb-stall-ccu"},
++ {0x8e14,0x4de,34,"rb-stall-cread"},{0x8e15,0x4e0,35,"rb-stall-cwrite"},{0x8e16,0x4e2,23,"2d-alive"},
++ {0x8e17,0x4e4,20,"blended"},
++ {0x8e18,0x45c,0,"ccu-busy"},{0x8e19,0x45e,2,"ccu-stall-color"},
++ {0x8e2c,0x4f2,1,"ccu-mem-latency"},{0x8e2d,0x4f4,2,"ccu-mem-samples"},{0x8e2e,0x4f6,7,"ccu-read"},{0x8e2f,0x4f8,8,"ccu-write"},
++ {0x0e1c,0x476,0,"uche-busy"},{0x0e1d,0x478,1,"uche-stall"},{0x0e1e,0x47a,2,"uche-mem-latency"},
++ {0x0e1f,0x47c,3,"uche-mem-samples"},{0x0e20,0x47e,4,"uche-read-tp"},{0x0e21,0x480,8,"uche-read-sp"},
++ {0xb610,0x48e,0,"tp-busy"},{0xb611,0x490,1,"tp-stall-uche"},{0xb612,0x492,10,"tp-px"},{0xb613,0x494,6,"tp-l1-req"},
++ {0xb614,0x496,7,"tp-l1-miss"},
++ {0xae10,0x4a6,0,"sp-busy"},{0xae11,0x4a8,4,"sp-stall-tp"},{0xae12,0x4aa,6,"sp-stall-rb"},
++ {0xae13,0x4ac,40,"fs-alu"},{0xae14,0x4ae,41,"fs-alu16"},{0xae15,0x4b0,37,"fs-tex"},
++};
++#define SPES_PERF (sizeof(spes_perf)/sizeof(spes_perf[0]))
++static int sg_perf=-1;
++static uint64_t sg_perf_was[SPES_PERF];
++static uint64_t spes_gpu_perf_read(unsigned i){
++ uint32_t r=(uint32_t)spes_perf[i].counter*4u,hi=touch_rd(sg.gpu,r+4),lo=touch_rd(sg.gpu,r),again=touch_rd(sg.gpu,r+4);
++ if(again!=hi){hi=again;lo=touch_rd(sg.gpu,r);}
++ return ((uint64_t)hi<<32)|lo;
++}
++static void spes_gpu_perf_report(void){
++ if(!sg.gpu || !redwood_gpu_ready())return;
++ if(sg_perf<0){
++  uint32_t v=1;(void)PE_parse_boot_argn("spesgpuperf",&v,sizeof(v));sg_perf=v!=0;
++  if(sg_perf)for(unsigned i=0;i<SPES_PERF;++i){
++   touch_wr(sg.gpu,(uint32_t)spes_perf[i].select*4u,spes_perf[i].what);sg_perf_was[i]=spes_gpu_perf_read(i);
++  }
++  return;
++ }
++ if(!sg_perf)return;
++ char line[900];size_t n=0;line[0]=0;
++ for(unsigned i=0;i<SPES_PERF && n<sizeof(line)-40;++i){
++  uint64_t now=spes_gpu_perf_read(i),d=now-sg_perf_was[i];sg_perf_was[i]=now;
++  n+=(size_t)scnprintf(line+n,sizeof(line)-n," %s %llu.%llu",spes_perf[i].name,d/1000000,d/100000%10);
++ }
++ printf("SPES GPU: perf (millions):%s\n",line);
++ printf("SPES GPU: mapped %llu pages, %llu follow the one before, %llu full 64 KiB runs\n",
++     sg_contig.pages,sg_contig.follow,sg_contig.runs16);
++}
+ static void spes_gpu_census_report(void){
++ spes_gpu_perf_report();
+  if(!sgc.ibs)return;
+  printf("SPES GPU: census: %llu IBs %llu words; %llu draws %llu vertices, %llu indirect; %llu dispatches "
+      "%llu groups; %llu blits %llu px (%llu clears %llu px); markers sysmem %u binning %u gmem %u resolve %u compute %u; %u unread\n",
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index fd8eb87..8ef7189 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -1733,6 +1733,20 @@ spes_glink_rpm_probe(void)
+ 	/* Checkpoint 6 (23-5): After TLB invalidation and synchronization */
+ 	LOG_CP("23-5 (Post-TLB-Sync)");
+ 
++	/*
++	 * CB0_ACTLR (0176): the live FDT's qcom,actlr = <0 0x3ff 0x30b> on this SMMU: shared TLB, and translations
++	 * fetched ahead (+15, deep). Without it the GPU waits for a page table walk at every new 4 KiB of a linear surface.
++	 * spesgpu_actlr=0 leaves the register as the firmware left it.
++	 */
++	{
++		uint32_t actlr = 0x30bu, was = touch_rd(smmu, context + 0x04u);
++		(void)PE_parse_boot_argn("spesgpu_actlr", &actlr, sizeof(actlr));
++		if (actlr) {
++			touch_wr(smmu, context + 0x04u, actlr);
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++		printf("SPES GPU: SMMU CB0 ACTLR %#x -> %#x (asked %#x)\n", was, touch_rd(smmu, context + 0x04u), actlr);
++	}
+ 	touch_wr(smmu, context + 0x00u, (1u << 0) | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 8) | (1u << 12)); /* CB0_SCTLR = ON | HUPCF */
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 
