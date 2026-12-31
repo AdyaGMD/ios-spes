@@ -1,0 +1,23 @@
+spes: sweetmgreset=2 moves the MobileGestalt cache aside once more (.bak2), for the 2x screen
+
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 74fb6db..1756c63 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -14657,9 +14657,14 @@ sweet_ls_reset(void)
+ 	int mgreset = 0, mgrestore = 0;
+ 	(void)PE_parse_boot_argn("sweetmgreset", &mgreset, sizeof(mgreset));
+ 	(void)PE_parse_boot_argn("sweetmgrestore", &mgrestore, sizeof(mgrestore));
+-	if (mgreset == 1 || mgrestore == 1) {
++	/*
++	 * sweetmgreset=2 moves it to .bak2: the 2x mode (spesscale=2) is an iPhone 11 screen, and the
++	 * answers cached at 1125x2436 still say artwork subtype 2436.
++	 */
++	if (mgreset == 1 || mgreset == 2 || mgrestore == 1) {
+ 		sweet_move_aside("/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/"
+-		    "Library/Caches/com.apple.MobileGestalt.plist", mgreset, mgrestore, "MG", ".bak");
++		    "Library/Caches/com.apple.MobileGestalt.plist", mgreset != 0, mgrestore, "MG",
++		    mgreset == 2 ? ".bak2" : ".bak");
+ 	}
+ }
+ #endif
