@@ -1,3 +1,27 @@
+# 17 ms at 1125x2436: what was measured, and all61 hangs, 2026-12-31 (23:00)
+
+- USER: "you should get it to 17ms in the native resolution"; the flicker in Geometry Dash is "just that its low fps".
+- OBSERVED all60 (0185 kernel, full resolution, 1115 MHz), pictures shots60.png: wallpaper, status bar and Geometry Dash are
+  right. So the black wallpaper came with SPES_SCALE=2. Scrolling 57-59 ms GPU a submission, the game with UI ~21-22 ms.
+- RULED OUT: ordered blending (all60u, TU_SPES_UNORDERED=1) and the GPU trace (all60v): same times, 48-49 frames held back.
+- userland/vkbench (tools/build-spes-vkbench.sh; job dev.spes.vkbench writes /private/var/tmp/vkbench.txt 45 s into each
+  boot): a blended full-screen layer costs 6.3 ms (solid) / 7.5-9.8 ms (textured) in memory into a linear target, 0.7 / 2.0-3.2
+  ms in tiles, 1.5 / 2.8-4.5 ms into a tiled UBWC target.
+- Root b28 = Turnip a2cbf287 with userland/turnip-patches/0003 (tiles or memory per pass, by those times), env TU_DEBUG=noconform +
+  TU_SPES_TUNE_LOG. OBSERVED all60t (log 223636): stable, right pictures, but scrolling only 58.5 -> 56.5 ms, game unchanged.
+  The model said ~20 ms, so it is wrong: ~12500 draws and ~1M command words a submission in tiles (180 tiles, 128x128).
+- OBSERVED (tune.txt): a scrolling frame shades ~33 Mpx = 12 screens; ONE pass of 40-50 draws has 25.7 Mpx = 9.4 screens. NEXT:
+  find out which layers these are (samples per draw), then fewer or cheaper ones, and larger tiles.
+- 0186 (contiguous GPU memory, 2 MiB blocks, at most 3 submissions ahead) linked after board_config.h was included (CI
+  53048943013). all61 did NOT come back: booted 22:41, not in Fastboot after 230 s, not on USB. Cause unknown, log not read yet.
+  NOT the lock group (IOKit starts before EARLY_BOOT: read in startup.c). Images all61p0/p3/p5/p6 = spespool= 0/3/5/6 (sum of
+  1 GPU buffers, 2 surfaces, 4 large pages) for finding the part.
+- 0187: with spesauto= the chip's watchdog (0xf017000, 25 s) resets a panicked or hung boot into Fastboot, and the end of the
+  log is kept in ramoops (0x5d100000), which sweet-log-pull.sh appends. NOT TESTED. CI for 8f48a70 -> xnu/out-0187, images all62
+  and all62p0/p3/p5/p6, output research/ci-0187.out.
+- Before a play image: take the job dev.spes.vkbench out of launchd.plist and TU_SPES_TUNE_LOG out of negronimetal/env.
+  Rollback of the root: tools/spes-root-sync.py rollback research/spes-b28 --write.
+
 # Back to full resolution; the goal is 17 ms a frame at 1125x2436, 2026-12-31 (22:00)
 
 - DECISION (user): drawing iOS at a lower resolution "is cheating"; "you should get it to 17ms in the native resolution".
