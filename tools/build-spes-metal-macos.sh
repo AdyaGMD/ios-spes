@@ -56,6 +56,12 @@ for p in "$root"/userland/metal-patches/m2v/*.patch; do
   git -C "$m2v" apply --whitespace=nowarn "$p"
   echo "m2v: spes $(basename "$p")"
 done
+# The same for the frontend, its bridge and the plug-in (paths from research/metal-build/src)
+for p in "$root"/userland/metal-patches/frontend/*.patch; do
+  if patch -p1 -R --dry-run -s -f -d "$b/src" < "$p" >/dev/null 2>&1; then continue; fi
+  patch -p1 -s --batch --no-backup-if-mismatch -d "$b/src" < "$p"
+  echo "frontend: spes $(basename "$p")"
+done
 # the bridge: a static library over metal2vulkan (iOSPlus10 scripts/metal/build-bridge.sh)
 br="$fs/phone/metal2/bridge"; mkdir -p "$b/bridge"
 llvm-as -o "$b/bridge/runtime_examples.air" "$m2v/crates/metal2vulkan-validation/fixtures/public/examples/runtime_examples.ll"

@@ -1,0 +1,143 @@
+spes: metal2vulkan's work counts and messages on the console (SPES_METAL_WORK=1), to see where copies come from.
+After Scion's tools/ios27/metal2/bridge/NativeMetalTelemetry.rs (MIT).
+
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.h
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.h
+@@ -21,6 +21,8 @@
+ // The pixel formats of the textures asked for (first eight distinct) and how many texture requests the runtime refused.
+ size_t native_bridge_metal_formats(char *out, size_t size);
+ size_t native_bridge_metal_telemetry(char *out, size_t size);
++size_t native_bridge_metal_work_delta(char *out, size_t size);
++size_t native_bridge_metal_take_message(char *out, size_t size);
+ // Structured cumulative artifact/driver-cache counters for offline qualification.
+ struct NmbShaderCacheStats;
+ bool native_bridge_metal_shader_cache_stats(struct NmbShaderCacheStats *out);
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -2005,6 +2005,11 @@
+  }
+  return at;
+ }
++// spes: the runtime's work since the last call, and its next distinct message (0: none).
++extern "C" size_t native_bridge_metal_work_delta(char *out,size_t size) {
++ out[0]=0;return gDevice?nmb_device_work_counts_delta(gDevice,out,size):0;
++}
++extern "C" size_t native_bridge_metal_take_message(char *out,size_t size) {out[0]=0;return nmb_take_message(out,size);}
+ // The telemetry table the plugin streams to the kernel's log: newline-separated rows of at most 90 characters.
+ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
+  size_t at=0;out[0]=0;
+--- a/flame/phone/metal2/bridge/NativeMetalObjects.h
++++ b/flame/phone/metal2/bridge/NativeMetalObjects.h
+@@ -46,6 +46,8 @@
+ };
+ bool nmb_device_shader_cache_stats(const NmbDevice *, struct NmbShaderCacheStats *);
+ size_t nmb_last_warning(char *out, size_t size);
++size_t nmb_take_message(char *out, size_t size);
++size_t nmb_device_work_counts_delta(const NmbDevice *device, char *out, size_t size);
+ bool nmb_device_max_threads_per_threadgroup(const NmbDevice *, uint64_t out[3]);
+ /* Device queries the runtime answers by Metal selector: Apple's private counts and flags where the device has an answer of its own,
+  * and the public queries. A selector's kind says its result and argument. */
+--- a/flame/phone/metal2/bridge/NativeMetalObjects.rs
++++ b/flame/phone/metal2/bridge/NativeMetalObjects.rs
+@@ -239,6 +239,7 @@
+         return;
+     }
+     log_message(message);
++    keep_message(message);
+     if message.severity >= MessageSeverity::Warning {
+         OTHER_MESSAGES[1].fetch_add(1, Relaxed);
+         if let Ok(mut last) = LAST_WARNING.lock() {
+@@ -247,6 +248,54 @@
+     } else {
+         OTHER_MESSAGES[0].fetch_add(1, Relaxed);
+     }
++}
++
++// The first 60 distinct messages of the process, until the plug-in takes them (Scion's NativeMetalTelemetry.rs, MIT, shortened).
++static KEPT_MESSAGES: std::sync::Mutex<(Vec<String>, Vec<String>)> = std::sync::Mutex::new((Vec::new(), Vec::new()));
++
++fn keep_message(message: &DebugMessage) {
++    let Ok(mut kept) = KEPT_MESSAGES.lock() else { return };
++    let (pending, seen) = &mut *kept;
++    let text: String = message.text.chars().take(400).collect();
++    let key = format!("{:?} {} {}", message.severity, message.id_name, text);
++    if seen.len() < 60 && !seen.contains(&key) {
++        seen.push(key.clone());
++        pending.push(key);
++    }
++}
++
++/// The oldest kept message not yet taken, as a C string; returns its length, 0 when there is none.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_take_message(out: *mut c_char, size: usize) -> usize {
++    guard(0, || {
++        let Ok(mut kept) = KEPT_MESSAGES.lock() else { return Ok(0) };
++        if kept.0.is_empty() {
++            return Ok(0);
++        }
++        let text = kept.0.remove(0);
++        Ok(copy_out(&text, out, size))
++    })
++}
++
++/// What the device's work counts (`Device::work_counts`) gained since the last call, "name+n name+n ...": returns the length.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_device_work_counts_delta(device: *const NmbDevice, out: *mut c_char, size: usize) -> usize {
++    static LAST: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
++    guard(0, || {
++        let counts = format!("{:?}", get(device)?.0.work_counts());
++        let now: Vec<(String, u64)> = counts.trim_start_matches("WorkCounts {").trim_end_matches('}').split(',')
++            .filter_map(|f| f.split_once(':')).filter_map(|(n, v)| Some((n.trim().to_owned(), v.trim().parse().ok()?))).collect();
++        let Ok(mut last) = LAST.lock() else { return Ok(0) };
++        let mut text = String::new();
++        for (name, value) in &now {
++            let before = last.iter().find(|(n, _)| n == name).map_or(0, |(_, v)| *v);
++            if *value > before {
++                text.push_str(&format!("{name}+{} ", value - before));
++            }
++        }
++        *last = now;
++        Ok(copy_out(&text, out, size))
++    })
+ }
+ 
+ /// The sink's counts into the caller's ten words: pipeline makings (count, total us, longest us, waited us, failed), messages (info,
+--- a/metal/plugin/NegroniMetal.mm
++++ b/metal/plugin/NegroniMetal.mm
+@@ -697,6 +697,28 @@
+ @implementation NMTLOpen
+ @end
+ 
++/*
++ * spes: SPES_METAL_WORK=1 in NMTL_DIR/env prints, to the console every 5 s, what metal2vulkan did since (its nonzero work
++ * counts: copies, shadows, stand-ins, submissions) and each distinct message once. For the unattended test boots; off by default.
++ */
++static void spes_work_loop(void)
++{
++	if (env_num("SPES_METAL_WORK", 0) != 1)
++		return;
++	dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++		static char text[8192];
++		for (;;) {
++			sleep(5);
++			size_t n = native_bridge_metal_work_delta(text, sizeof(text));
++			n = n < sizeof(text) ? n : sizeof(text) - 1;
++			for (size_t at = 0; at < n; at += 480)
++				nlog("work%s %.480s", at ? " ..." : "", text + at);
++			for (int k = 0; k < 8 && native_bridge_metal_take_message(text, sizeof(text)); k++)
++				nlog("m2v: %.500s", text);
++		}
++	});
++}
++
+ /* backboardd: the frontend's counters every 10 s into NMTL_DIR/metal.log while NMTL_DIR/telemetry exists */
+ static void telemetry_loop(void)
+ {
+@@ -968,6 +990,7 @@
+ 			const long wd = env_num("NEGRONIMETAL_WATCHDOG", -1); /* 1 / 0 force it on / off; default: backboardd only */
+ 			if (!strcmp(getprogname(), "backboardd"))
+ 				telemetry_loop();
++			spes_work_loop();
+ 			if (wd == 1 || (wd < 0 && !strcmp(getprogname(), "backboardd")))
+ 				watchdog_start();
+ 		} /* a clean refusal removed its strike file (deadman_refused); a hang keeps its strike (deadman_mark) */

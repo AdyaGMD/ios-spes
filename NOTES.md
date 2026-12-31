@@ -1,3 +1,32 @@
+# Unattended test loop (0171 + tools/spes-loop.py); lost files restored, 2026-12-31
+
+- User deleted the old checkout; re-cloned to ~/Documents/iosspes. Branch `autotest` (from
+  codex/gpu-address-space a3f9835). Goal now: games running smoothly, and testing without the user's
+  hands. iOS 26 was asked for and then dropped by the user ("ok no ios 26 yet then").
+- PHONE UNCHANGED (observed in OrangeFox): userdata holds the 16 GiB journaled HFSX iOS root. Fastboot
+  says `partition-type:userdata:f2fs`; that is NOT evidence of Android, ignore it.
+- Last boot's log (research/loop/last-state.txt, flush 10): 785 MHz, spesgpu_cache=1, gpu_va=1, so a 0170
+  kernel ran after the previous entry. 0 "no addresses left" (1175 before 0170). 51.4 ms/timed submission
+  over the whole log, by-hand workload, not comparable with earlier numbers.
+- Busiest 5 s of that log: 67 submissions, 4486 blits = 2168 Mpx, of which clears 609 Mpx. So about
+  1559 Mpx of COPIES, ~8 full screens a submission. Copies still dominate; their cause is not known yet.
+- Restored (ignored by git): recovery/orangefox-spes-miui.img (SHA256 as recorded below), dtb/spes-live.dtb
+  (402350 B), research/ipsw-x/d22ap.adt (186084 B), backup/20261231/ (37 partitions, each SHA-256 checked
+  against the phone; modemst/fsg/persist/fsc included), xnu/out-0170, research/{ios-flame,metal2vulkan,
+  m2v-720ef1ce,ip10-c0a451f,iOSPlus10,AdrenoMetal,mesa-build}. Root copy research/spes-phone-root-20261231.img
+  was still being read when this was written. NOT restored: HackiOS userland clone, Turnip build
+  (take the dylib from the root copy), iPhoneOS16.5 SDK (Xcode 27.2's is being tried).
+- 0171 `spesauto=SECS [spesautot0=90]`: unlock swipe, 8 s idle, then home-screen flicks, `SPES AUTO: phase`
+  lines, then a reset into Fastboot (PM6125 PON SOFT_RB_SPARE + IMEM reason, PS_HOLD hard reset). The reason
+  is written at arm time too, so a forced power-key reset should also land in Fastboot. NOT TESTED on the
+  phone. Panics and hard hangs still need a hand. CI 53019824982 was queued for a macos-15 runner.
+- `tools/spes-loop.py run IMAGE...`: boots each image, waits for Fastboot, boots OrangeFox, pulls the log,
+  prints per-phase GPU numbers. Flashes nothing.
+- userland/metal-patches/frontend/0001: SPES_METAL_WORK=1 in /var/db/negronimetal/env prints metal2vulkan's
+  work counts (copies, shadows, stand-ins) every 5 s. Not built or installed yet.
+- NEXT: build all51 (0171, last boot's args + spesauto), run the loop, install the counter build as batch 13,
+  read which copies dominate, fix those. Then games: clients list, iOSPlus10 flame 0008-0016.
+
 # all50 result: address exhaustion; 0170 prepared, 2026-10-29
 
 - User: "I think it's faster", some rendering flickers; asks for more speed.
