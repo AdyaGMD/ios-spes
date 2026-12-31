@@ -1,3 +1,24 @@
+# Geometry Dash runs on the GPU; two causes of its later crash found, 2026-12-31 (night)
+
+- OBSERVED, all52 (0171-0173, CI 53026178354, image sha a9c7eb38...) with b17 (log 195516): Geometry Dash loads NegroniGL,
+  gets a GLES 2 context on the A610, presents 2436x1125 frames, ~27 submissions/s at ~24 ms, no crash until the reset.
+  Whether the picture is right on the screen has NOT been seen by anybody yet: needs the user's eyes.
+- OBSERVED, Turnip 1ea85ae2 (b17), hands-free scrolling: copies ~1790 -> ~375 Mpx per 5 s, 82 -> ~67 ms a submission,
+  copy-backs 0.
+- b18 INSTALLED = metal2vulkan tail rows (userland/metal-patches/m2v/0003, NegroniMetal fbcb9280) + NegroniGL without
+  glFinish at each present. OBSERVED (log 200342): UI blits ~650 Mpx per 5 s of which ~630 Mpx clears, so copies are
+  ~20 Mpx per 5 s; UI still 62-65 ms a submission. The rest is clears and drawing, not copies.
+- OBSERVED, same log: the game then queued 43-47 frames/s of 24 ms each. After ~1 s of backlog the kernel said "backend
+  stopped: no answer" with rptr still moving, no fault; every submit then failed (errno 19) and the game crashed (SIGSEGV).
+  READ IN SOURCE: gpuWait() gives the whole GPU up when ONE fence is not reached in 1 s. The GPU had not hung.
+- Fixes: 0175 (such a wait counts from the last finished submission) and userland/gles-patches/0001 (a present waits for the
+  submissions of the present before it: at most one frame ahead). 0174 = spare surface rows + trapLock waits for the GPU.
+  Both kernel patches pass `tools/kcheck.sh`; neither has booted.
+- NegroniGL.bundle/env: KEY=VALUE lines, so FD_MESA_DEBUG is tuned without a build. `tools/spes-game-report.sh LOG`.
+- RUNNING when written: b19-sysmem and b19-gmem (NegroniGL cc1bb461, sysmem against tile mode) on all52, logs in
+  research/loop; CI 53030291428 / 53030295838 for 0171-0175 -> xnu/out-0175 (status in research/ci-0175.out).
+- NEXT: all53 from out-0175, hands-free run, then a play image (SECS=0) for the user. If still slow: 2x render scale.
+
 # Games: Geometry Dash installed and starts; shadow copies traced to Turnip; hands-free loop works, 2026-12-31 (evening)
 
 - Hands-free loop WORKS (observed 4 times): `tools/spes-loop.py run IMG` boots, the kernel (patch 0171, CI run

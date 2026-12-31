@@ -1,0 +1,58 @@
+spes: a program that presents without glFinish runs at most one frame ahead of the GPU.
+
+CoreAnimation hands out the next drawable before the GPU is done with the ones queued, so nothing held Geometry Dash
+back: 50 submissions of 24 ms waited in the ring (all52), more than a second of touch delay. Each present now waits for
+the submissions made up to the one before it.
+
+--- a/drm/negroni_drm.h
++++ b/drm/negroni_drm.h
+@@ -25,6 +25,9 @@
+  * false: no RedwoodGPU yet, or a kernel without 0289 (view.c then uses glFinish). Read once.
+  */
+ bool ngl_drm_kernel_waits_for_gpu(void);
++/* spes: the process's newest submission (0: none), and a wait of at most ms for one (msm ABI only) */
++uint32_t ngl_drm_last_submission(void);
++bool ngl_drm_wait_submission(uint32_t seq, uint32_t ms);
+ 
+ /*
+  * One log line. NEGRONIGL_LOG: "console" (default: /dev/console, the kernel console = serial/USB
+--- a/drm/negroni_drm.c
++++ b/drm/negroni_drm.c
+@@ -714,6 +714,22 @@
+ /* last fence the kernel gave this process (lock held to read or write) */
+ static uint32_t msm_last_fence;
+ 
++uint32_t
++ngl_drm_last_submission(void)
++{
++	pthread_mutex_lock(&lock);
++	uint32_t seq = abi == NGL_ABI_MSM_STRUCT ? msm_last_fence : 0;
++	pthread_mutex_unlock(&lock);
++	return seq;
++}
++
++bool
++ngl_drm_wait_submission(uint32_t seq, uint32_t ms)
++{
++	return seq == 0 || conn == IO_OBJECT_NULL || abi != NGL_ABI_MSM_STRUCT ||
++	    msm_fence_wait(seq, mono_ns() + (int64_t)ms * 1000000ll) == 0;
++}
++
+ /* msm ABI: the kernel runs the submission; the syncobjs are ours. */
+ static int
+ msm_gem_submit(struct drm_msm_gem_submit *r)
+--- a/view.c
++++ b/view.c
+@@ -283,6 +283,12 @@
+ 	}
+ 	NGL_CUR(g);
+ 	ngl_flush();
++	if (!finish_mode) {
++		static uint32_t presented;      /* the submissions up to the last present */
++		uint32_t before = presented;
++		(void)ngl_drm_wait_submission(before, 900);
++		presented = ngl_drm_last_submission();
++	}
+ 	struct ngl_nw *nw = g->view;
+ 	if (nw == NULL) {
+ 		static int logged;
