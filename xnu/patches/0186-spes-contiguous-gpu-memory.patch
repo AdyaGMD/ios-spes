@@ -327,16 +327,17 @@ index fc5eac4..779df4e 100644
  		IOLog("RedwoodGPU: %u submissions in %llu ms: %u command buffers and %u buffers named, %llu KB out of the cache "
 diff --git a/iokit/Kernel/arm/SpesPool.cpp b/iokit/Kernel/arm/SpesPool.cpp
 new file mode 100644
-index 0000000..f2c1847
+index 0000000..0ab9037
 --- /dev/null
 +++ b/iokit/Kernel/arm/SpesPool.cpp
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,159 @@
++#include "SpesPool.h"
++
 +#ifdef SWEET
 +#include <IOKit/IOLib.h>
 +#include <IOKit/IOLocks.h>
 +#include <kern/startup.h>
 +#include <mach/vm_param.h>
-+#include "SpesPool.h"
 +
 +extern "C" vm_offset_t io_map(vm_map_offset_t phys, vm_size_t size, unsigned int flags, vm_prot_t prot, bool unmappable);
 +/* osfmk/arm/memory_types.h, not exported to IOKit: VM_WIMG_COPYBACK and VM_WIMG_WCOMB */
@@ -491,10 +492,10 @@ index 0000000..f2c1847
 +#endif /* SWEET */
 diff --git a/iokit/Kernel/arm/SpesPool.h b/iokit/Kernel/arm/SpesPool.h
 new file mode 100644
-index 0000000..441ee87
+index 0000000..a57adc9
 --- /dev/null
 +++ b/iokit/Kernel/arm/SpesPool.h
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,33 @@
 +/*
 + * 0186: big contiguous memory for the GPU. XNU's own memory is above 4 GiB and handed out in scattered 16 KiB pages, so
 + * the GPU's MMU had an entry to fetch for every 4 KiB. 0xA0000000-0xE0000000 is RAM nobody uses (the scanout pool ends
@@ -504,6 +505,7 @@ index 0000000..441ee87
 + */
 +#ifndef _SPES_POOL_H
 +#define _SPES_POOL_H
++#include <pexpert/arm64/board_config.h>
 +#ifdef SWEET
 +#include <IOKit/IOMemoryDescriptor.h>
 +
