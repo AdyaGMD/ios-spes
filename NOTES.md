@@ -24,8 +24,23 @@
   prints per-phase GPU numbers. Flashes nothing.
 - userland/metal-patches/frontend/0001: SPES_METAL_WORK=1 in /var/db/negronimetal/env prints metal2vulkan's
   work counts (copies, shadows, stand-ins) every 5 s. Not built or installed yet.
-- NEXT: build all51 (0171, last boot's args + spesauto), run the loop, install the counter build as batch 13,
-  read which copies dominate, fix those. Then games: clients list, iOSPlus10 flame 0008-0016.
+- LATER THE SAME DAY (observed): root copy finished at full size (state before batch 13). Turnip dylib
+  taken from it. Counter build compiled (tools/build-spes-metal-macos.sh, about 2.5 min, Xcode's iphoneos SDK).
+- BATCH 13 INSTALLED, NOT BOOTED: NegroniMetal counter build + SPES_METAL_WORK=1 in the env file. 47 blocks
+  verified before and read back after; rollback payloads in research/spes-batch13-delta. Turnip, clients
+  and Info.plist unchanged. Phone was left in OrangeFox.
+- CI for 0171: 53019824982 failed because GitHub never gave it a runner (not a code failure). Running now:
+  53022041868 (macos-15) and 53022045723 (macos-15-intel, never tried before for this kernel). A script
+  takes the first success -> xnu/out-0171 -> all51 (spesauto=240 spesautot0=110) -> tools/spes-loop.py run.
+- Newer Metal front end BUILT, NOT INSTALLED: iOSPlus10 1910109 (flame 0008-0015: MSL source libraries,
+  argument buffers, WebGL render pass; same metal2vulkan 720ef1ce) in research/metal-build-1910109/stage.
+  tools/build-spes-metal-macos.sh now pins it (IP10_PIN=c0a451f for the installed one, whose output is the
+  old research/metal-build). Extra clients can go in /var/db/negronimetal/clients, no bundle change.
+- Idea, NOT WRITTEN: metal2vulkan copies a shadowed IOSurface in at every encoder. SweetSurface bumps the
+  surface seed at each CPU write unlock, so an unchanged seed and no GPU write could skip that copy.
+  Only worth doing if all51's work counts show buffer shadows dominate.
+- NEXT: read all51 (did the reset reach Fastboot? which `work` counts dominate?), fix that copy, compare
+  with the loop. Then batch 14 = newer front end + game clients, WebGL in Safari, then PPSSPP/RetroArch.
 
 # all50 result: address exhaustion; 0170 prepared, 2026-10-29
 

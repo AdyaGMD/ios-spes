@@ -3,12 +3,13 @@
 # (NWylynko/ios-flame 745c434, MIT) + its bridge over metal2vulkan (steelbrain 720ef1ce, GPL-2.0+/LGPL-3.0+,
 # linked statically: keep this script and the sources with any binary handed out) + iOSPlus10's patches, with
 # their A730 device answers (flame 0003) turned into A610 ones. Never touches the phone.
-#   out: research/metal-build/stage/System/Library/Extensions/NegroniMetal.bundle (+ our Turnip) and the probes.
+#   out: research/metal-build-$pin/stage/System/Library/Extensions/NegroniMetal.bundle (+ our Turnip) and the probes.
 set -euo pipefail
 [[ $# == 5 ]] || { echo 'usage: build-spes-metal-macos.sh IOSPLUS10 IOS_FLAME METAL2VULKAN IOS_SDK TURNIP_DYLIB' >&2; exit 2; }
 ip10=$(cd "$1" && pwd); flame=$(cd "$2" && pwd); m2vrepo=$(cd "$3" && pwd); sdk=$(cd "$4" && pwd); turnip=$(cd "$(dirname "$5")" && pwd)/$(basename "$5")
-root=$(cd "$(dirname "$0")/.." && pwd); b="$root/research/metal-build"
-[[ $(git -C "$ip10" rev-parse --short=7 HEAD) == c0a451f ]] || { echo 'iOSPlus10 not at c0a451f' >&2; exit 1; }
+root=$(cd "$(dirname "$0")/.." && pwd); pin=${IP10_PIN:-1910109}   # flame 0008-0015: refusal log, MSL source libraries, argument buffers, WebGL (c0a451f: 0001-0007)
+b="$root/research/metal-build-$pin"
+[[ $(git -C "$ip10" rev-parse --short=7 HEAD) == "$pin" ]] || { echo "iOSPlus10 not at $pin" >&2; exit 1; }
 git -C "$flame" cat-file -e 745c4341af86089efb0df851fa8a27fb8face624^{commit}
 git -C "$m2vrepo" cat-file -e 720ef1ce9ae2a2068999a8675717418b9416283e^{commit}
 export PATH="$HOME/.cargo/bin:/opt/homebrew/opt/llvm/bin:$PATH"
