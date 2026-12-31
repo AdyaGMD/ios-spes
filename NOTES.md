@@ -1,3 +1,26 @@
+# Back to full resolution; the goal is 17 ms a frame at 1125x2436, 2026-12-31 (22:00)
+
+- DECISION (user): drawing iOS at a lower resolution "is cheating"; "you should get it to 17ms in the native resolution".
+  SPES_SCALE=2 (0180/0182) stays in the tree, off by default. Do not use it for the user's images.
+- OBSERVED all58 (0182, 828x1792, log 213033) and all59 (0183, CI 53041540482/53041544114, log 214302): 0 held back, no GPU
+  fault. In all58 every second frame was the boot log (user saw it flicker): 0182 had made the default surface 828x1792 and
+  CoreAnimation took it as one of its two buffers. 0183 gives it the panel's size: 1 copied frame in all59, no flicker seen
+  in its pictures. UI submissions cost 0.15 ms of CPU (was 3-5), home/App Library 16.9 ms GPU, game + UI 82-89 submissions/s.
+- Wallpaper black and status bar red at 828x1792 (user, pictures). Read in SpringBoardHome: the screen type needs 414x896, 2x
+  AND artwork subtype 1792. GUESS: MobileGestalt's cache still says 2436. 0184 adds sweetmgreset=2 (.bak2); NOT run, and not
+  wanted at full resolution (the cached iPhone X answers are right there).
+- 0185: with a game each submission flushed the whole 6 MB drawable from the cache (3.4-3.9 ms, lock held). Cause read in pmap:
+  wired mappings never lose the modified bit. A surface its maker gave to the GPU now goes out only when locked for writing.
+  New log line "RedwoodGPU: out of the cache: surfaces N new, N locked, N by time".
+- FULL RESOLUTION, where 64 ms go (all55 counters, 785 MHz): ~9 screens of 3D pixels a submission at only 0.65 pixels a
+  clock; plain clears do 4 a clock (~12 GB/s), so the bus is not the limit; SP and TP wait for the RB, the RB does not wait
+  for its cache; start-up registers equal Linux's. SUSPECT, not shown: Turnip's FLUSH_PER_OVERLAP_AND_OVERWRITE (used when a
+  shader reads the attachment). Test: root b24 = Turnip 274cfc8e with userland/turnip-patches/0002 (GPU trace says "ordered"
+  per pass; TU_SPES_UNORDERED=1 turns it off) and env MESA_GPU_TRACES=print, MESA_GPU_TRACEFILE=.../gputrace.txt.
+  Rollback: tools/spes-root-sync.py rollback research/spes-b24 --write. Take the trace out of env before a play image.
+- RUNNING when written: CI for acee26a (0184, 0185) 53043675765/53043678942 -> xnu/out-0185, all60 (full resolution, GPU at
+  1115 MHz, auto) and all60play; log research/loop/spes-ios-graphics-all60-*.txt.
+
 # Geometry Dash visible and right way round; flashing, GPU fault and 2x drawing in one kernel (0179-0181), 2026-12-31 (late)
 
 - OBSERVED (all55 = 0177 kernel, root b22; log 204244, seen by the user): Geometry Dash is on the panel. It was invisible

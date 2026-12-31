@@ -1,0 +1,46 @@
+spes: the GPU trace says which passes ran in the ordered (flush per overlap) mode; TU_SPES_UNORDERED=1 turns it off to measure it
+
+diff -ru a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc	2026-12-31 21:51:04
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc	2026-12-31 21:51:04
+@@ -2061,7 +2061,9 @@
+ 
+    trace_end_render_pass(&cmd->trace, &cmd->cs, gmem,
+                          cmd->state.rp.drawcall_count,
+-                         avg_per_sample_bandwidth, cmd->state.lrz.valid,
++                         avg_per_sample_bandwidth,
++                         cmd->state.rp.sysmem_single_prim_mode,
++                         cmd->state.lrz.valid,
+                          cmd->state.rp.lrz_disable_reason,
+                          cmd->state.rp.lrz_disabled_at_draw, addr);
+ }
+diff -ru a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+--- a/src/freedreno/vulkan/tu_pipeline.cc	2026-12-31 21:51:04
++++ b/src/freedreno/vulkan/tu_pipeline.cc	2026-12-31 21:51:04
+@@ -3375,6 +3375,15 @@
+        fs->fs.dynamic_input_attachments_used) ?
+       FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH;
+ 
++   /* spes: TU_SPES_UNORDERED=1, a measurement: what that mode costs. Overlapping
++    * draws that read the attachment may then read old pixels.
++    */
++   static int spes_unordered = -1;
++   if (spes_unordered < 0)
++      spes_unordered = getenv("TU_SPES_UNORDERED") != NULL;
++   if (spes_unordered)
++      sysmem_prim_mode = NO_FLUSH;
++
+    if (sysmem_prim_mode == FLUSH_PER_OVERLAP_AND_OVERWRITE)
+       *sysmem_single_prim_mode = true;
+ 
+diff -ru a/src/freedreno/vulkan/tu_tracepoints.py b/src/freedreno/vulkan/tu_tracepoints.py
+--- a/src/freedreno/vulkan/tu_tracepoints.py	2026-12-31 21:51:04
++++ b/src/freedreno/vulkan/tu_tracepoints.py	2026-12-31 21:51:04
+@@ -94,6 +94,7 @@
+     end_args=[Arg(type='bool',                                  var='tiledRender',                                          c_format='%s', to_prim_type='({} ? "true" : "false")'),
+               Arg(type='uint32_t',                              var='drawCount',                                            c_format='%u'),
+               Arg(type='uint32_t',                              var='avgPerSampleBandwidth',                                c_format='%u'),
++              Arg(type='uint32_t',                              var='ordered',                                              c_format='%u'),
+               Arg(type='bool',                                  var='lrz',                                                  c_format='%s', to_prim_type='({} ? "true" : "false")'),
+               Arg(type='const char *',                          var='lrzDisableReason',                                     c_format='%s'),
+               Arg(type='uint32_t',                              var='lrzDisabledAtDraw',                                    c_format='%u'),
