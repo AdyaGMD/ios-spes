@@ -35,6 +35,7 @@ b=a+"\n      /* SPES: match the kernel's SM6225 bank layout. */\n      if (id->c
 assert s.count(a)==1
 p.write_text(s.replace(a,b))
 PY
+  for p in "$root"/userland/turnip-patches/*.patch; do patch -s --no-backup-if-mismatch -d "$src" -p1 < "$p"; echo "turnip: spes $(basename "$p")"; done
   find "$src" -name '*.orig' -delete
   touch "$src/.spes-turnip"
 fi

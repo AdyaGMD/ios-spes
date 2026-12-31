@@ -1,0 +1,19 @@
+spes: an image made for host allocations needs no dedicated allocation.
+
+tu_get_external_image_format_properties() reports HOST_ALLOCATION as importable and not DEDICATED_ONLY, but the memory
+requirements asked a dedicated allocation of every image with an external handle type. metal2vulkan binds an IOSurface's
+image at an offset of the buffer's import, so it refused each one and copied the surface in and out of every pass
+(all51: 2.7 full screens copied back a submission). The same as Mesa's own rule for the other handle types.
+
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -1007,7 +1007,8 @@
+          VkMemoryDedicatedRequirements *req =
+             (VkMemoryDedicatedRequirements *) ext;
+          req->requiresDedicatedAllocation =
+-            image->vk.external_handle_types != 0;
++            (image->vk.external_handle_types &
++             ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT) != 0;
+          req->prefersDedicatedAllocation = req->requiresDedicatedAllocation;
+          break;
+       }
