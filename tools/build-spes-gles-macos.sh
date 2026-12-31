@@ -55,6 +55,31 @@ b='*why = "spes: the display waits for the GPU fence, the IOSurface lock does no
 if b not in s:
     assert s.count(a)==1; open(p,'w').write(s.replace(a,b))
 PY
+# BUNDLE/env: KEY=VALUE lines set before anything of ours reads them (sandboxed applications can read the bundle), so
+# FD_MESA_DEBUG and the like are tuned on the phone without a new build.
+if ! grep -q spes_bundle_env "$t/view.c"; then cat >> "$t/view.c" <<'C'
+
+__attribute__((constructor)) static void
+spes_bundle_env(void)
+{
+	char path[600], line[256];
+	bundle_file(path, sizeof(path), "env");
+	FILE *f = path[0] != 0 ? fopen(path, "r") : NULL;
+	while (f != NULL && fgets(line, sizeof(line), f) != NULL) {
+		line[strcspn(line, "\r\n")] = 0;
+		char *eq = strchr(line, '=');
+		if (line[0] != '#' && eq != NULL && eq != line) {
+			*eq = 0;
+			setenv(line, eq + 1, 1);
+			ngl_log("negronigl: env %s=%s", line, eq + 1);
+		}
+	}
+	if (f != NULL) {
+		fclose(f);
+	}
+}
+C
+fi
 export PATH="$root/research/mesa-build/venv/bin:/opt/homebrew/opt/bison/bin:$PATH"
 cat > "$b/cross.ini" <<INI
 [binaries]
