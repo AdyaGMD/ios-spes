@@ -17,6 +17,8 @@ while [[ -z $win && $(date +%s) -lt $end ]]; do
     s=$(gh run view "${runs[$i]}" -R $repo --json status,conclusion --jq '.status+" "+.conclusion' 2>/dev/null || echo unknown)
     case "$s" in
       'completed success') win=${runs[$i]}; break ;;
+      'completed cancelled')   # xnu.yml keeps one run per branch and runner: a newer one replaced this
+        echo "run ${runs[$i]} was cancelled (a newer run of $branch?)" >&2; exit 1 ;;
       'completed failure'|'completed startup_failure')
         # a run that never got a machine has no steps
         n=$(gh api "repos/$repo/actions/runs/${runs[$i]}/jobs" --jq '[.jobs[].steps[]?]|length')

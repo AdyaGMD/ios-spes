@@ -1,0 +1,29 @@
+spes: say which IOSurface a texture was refused over, and who asked for it
+
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -1690,7 +1690,23 @@
+  if(!page || (page&(page-1)) || !base || ((uintptr_t)base&(page-1)) || !allocation || allocation>SIZE_MAX-(page-1))return nil;
+  const size_t bytes=(allocation+page-1)&~(page-1);
+  NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer)return nil;
+- NBTexture *texture=textureOnBuffer(buffer,d,0,IOSurfaceGetBytesPerRow(surface),true);if(!texture)return nil;
++ NBTexture *texture=textureOnBuffer(buffer,d,0,IOSurfaceGetBytesPerRow(surface),true);
++ if(!texture) {   // spes: which surface, and who asked (the first few)
++  static std::atomic<unsigned> said{0};
++  if(said++<6) {
++   NBLOG(@"native-metal: refused surface %u is %zux%zu bpr %zu fmt %x size %zu, asked as %lux%lu fmt %lu usage %lu",
++         IOSurfaceGetID(surface),IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),IOSurfaceGetBytesPerRow(surface),
++         (unsigned)IOSurfaceGetPixelFormat(surface),IOSurfaceGetAllocSize(surface),(unsigned long)d.width,(unsigned long)d.height,
++         (unsigned long)d.pixelFormat,(unsigned long)d.usage);
++   void *frames[14];const int count=backtrace(frames,14);
++   for(int i=1;i<count;i++) {
++    Dl_info info;if(!dladdr(frames[i],&info) || !info.dli_fname)continue;
++    const char *file=strrchr(info.dli_fname,'/');
++    NBLOG(@"native-metal:   from %s+%#lx",file?file+1:info.dli_fname,(unsigned long)((char *)frames[i]-(char *)info.dli_fbase));
++   }
++  }
++  return nil;
++ }
+  texture.surface=(IOSurfaceRef)CFRetain(surface);return (id<MTLTexture>)texture;
+ }
+ - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {

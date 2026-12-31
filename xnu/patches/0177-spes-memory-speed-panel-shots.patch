@@ -1,0 +1,196 @@
+spes: memory speed test, every GPU counter on its own short lines, and pictures of the panel in the log
+
+SPES MEM: stream and dependent-read time before and after the DDR vote. SPES SHOT: 60x133 RGB565 of what the panel
+shows, at idle and every 12 s of the flick phase of spesauto (tools/spes-shots.py).
+
+diff --git a/bsd/dev/spes_autotest.c b/bsd/dev/spes_autotest.c
+index 9739f34..47c4394 100644
+--- a/bsd/dev/spes_autotest.c
++++ b/bsd/dev/spes_autotest.c
+@@ -37,6 +37,8 @@ extern bool sweet_pon_update(uint8_t reg, uint8_t mask, uint8_t value);
+ /* sweet_ufs.c: write the console log out now; true when it is on the disk */
+ extern bool sweet_log_flush_now(void);
+ void spes_autotest_init(void);
++/* SweetFramebuffer.cpp: the picture on the panel, small, into the log */
++extern void sweet_fb_thumbnail(const char *tag);
+ 
+ #define AUTO_IMEM_PA            0x0c125000u
+ #define AUTO_IMEM_REASON        0x65cu
+@@ -179,6 +181,7 @@ auto_thread(__unused void *arg, __unused wait_result_t wr)
+ 		auto_sleep(2500);
+ 		printf("SPES AUTO: phase idle %u\n", auto_uptime());
+ 		auto_sleep(8000);
++		sweet_fb_thumbnail("idle");
+ 		printf("SPES AUTO: phase flick %u\n", auto_uptime());
+ 		uint32_t flicks = 0;
+ 		while (auto_uptime() + 5 < end) {
+@@ -187,6 +190,12 @@ auto_thread(__unused void *arg, __unused wait_result_t wr)
+ 			auto_swipe(180, 1300, 900, 1300, 160);
+ 			auto_sleep(600);
+ 			flicks += 2;
++			/* every 12 s: what an application opened meanwhile looks like */
++			if (flicks % 16 == 0) {
++				char tag[16];
++				(void)snprintf(tag, sizeof(tag), "t%u", auto_uptime());
++				sweet_fb_thumbnail(tag);
++			}
+ 		}
+ 		printf("SPES AUTO: phase end %u, %u flicks\n", auto_uptime(), flicks);
+ 	}
+diff --git a/bsd/dev/spes_gpu_backend.h b/bsd/dev/spes_gpu_backend.h
+index c1bc845..0589b3b 100644
+--- a/bsd/dev/spes_gpu_backend.h
++++ b/bsd/dev/spes_gpu_backend.h
+@@ -308,12 +308,12 @@ static void spes_gpu_perf_report(void){
+   return;
+  }
+  if(!sg_perf)return;
+- char line[900];size_t n=0;line[0]=0;
+- for(unsigned i=0;i<SPES_PERF && n<sizeof(line)-40;++i){
++ char line[260];size_t n=0;line[0]=0;
++ for(unsigned i=0;i<SPES_PERF;++i){   /* short lines: the console cuts long ones */
+   uint64_t now=spes_gpu_perf_read(i),d=now-sg_perf_was[i];sg_perf_was[i]=now;
+   n+=(size_t)scnprintf(line+n,sizeof(line)-n," %s %llu.%llu",spes_perf[i].name,d/1000000,d/100000%10);
++  if(i%8==7 || i+1==SPES_PERF){printf("\nSPES GPU: perf (millions):%s\n",line);n=0;line[0]=0;}
+  }
+- printf("SPES GPU: perf (millions):%s\n",line);
+  printf("SPES GPU: mapped %llu pages, %llu follow the one before, %llu full 64 KiB runs\n",
+      sg_contig.pages,sg_contig.follow,sg_contig.runs16);
+ }
+@@ -448,6 +448,33 @@ static bool spes_gpu_address_space(uint64_t *l1) {
+  to_memory((vm_offset_t)&l1[2],16);
+  return true;
+ }
++/*
++ * 0177: how fast this processor reads memory: a stream of 32 MiB, and a chain of dependent reads all over it (each
++ * waits for the one before). LPDDR4X at 2133 MHz should give several GB/s and ~100-200 ns; a slow clock shows in both.
++ */
++static void spes_mem_speed(const char *when){
++ vm_offset_t memory=0;const vm_size_t size=32u<<20;
++ if(kmem_alloc(kernel_map,&memory,size,KMA_DATA|KMA_ZERO,VM_KERN_MEMORY_IOKIT)!=KERN_SUCCESS)return;
++ const uint32_t lines=(uint32_t)(size/64);uint32_t at=0;
++ for(uint32_t i=0;i<lines;++i){   /* a full-period LCG over the lines: one long chain */
++  uint32_t next=(at*1664525u+1013904223u)&(lines-1);
++  *(volatile uint32_t *)(memory+(vm_offset_t)at*64)=next;at=next;
++ }
++ to_memory(memory,size);
++ uint64_t sum=0,a=mach_absolute_time();
++ for(vm_offset_t p=memory;p<memory+size;p+=64){
++  uint64_t x,y;__asm__ volatile("ldp %0,%1,[%2]":"=r"(x),"=r"(y):"r"(p));sum+=x^y;
++ }
++ uint64_t b=mach_absolute_time();
++ to_memory(memory,size);
++ uint64_t c=mach_absolute_time();uint32_t hop=0;
++ for(uint32_t i=0;i<100000;++i)hop=*(volatile uint32_t *)(memory+(vm_offset_t)hop*64);
++ uint64_t d=mach_absolute_time();
++ /* 19.2 MHz: 1 tick = 52.08 ns */
++ printf("SPES MEM: %s: read %llu MB/s, %llu ns a dependent read (%llu %u)\n",when,
++     (uint64_t)size*192/10/(b-a?b-a:1),(d-c)*10000/192/100000,sum&1,hop&1);
++ kmem_free(kernel_map,memory,size);
++}
+ static bool spes_gpu_backend_start(vm_offset_t gpu,vm_offset_t smmu,uint32_t context,
+     vm_offset_t dma,uint64_t *l1,uint32_t tail){
+  if(sg.ready || sg.faulted)return false;
+@@ -466,7 +493,10 @@ static bool spes_gpu_backend_start(vm_offset_t gpu,vm_offset_t smmu,uint32_t con
+   * (the RPM rounds to a DDR level); 0 = no vote.
+   */
+  uint32_t ddr=0;(void)PE_parse_boot_argn("spesddr_khz",&ddr,sizeof(ddr));
++ spes_mem_speed("before the DDR vote");
+  if(ddr)(void)spes_rpm_kvp(0,0x326b6c63u /* "clk2" */,0,0x007a484bu /* "KHz" */,ddr);
++ delay(20000);
++ spes_mem_speed("after the DDR vote");
+  uint32_t cached = 0;
+  (void)PE_parse_boot_argn("spesgpu_cache", &cached, sizeof(cached));
+  sg.cacheable=cached!=0;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 605d7ff..e8bd96a 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -44,6 +44,8 @@ extern "C" void redwood_gpu_ring(uint32_t *rptr, uint32_t *tail);
+ extern "C" void spes_modem_init(void);  /* iokit/Kernel/arm/SpesModem.cpp (boot-arg modem=1) */
+ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
++class AppleCLCD;
++static AppleCLCD *gShotFB;              /* 0177: whose picture goes to the log */
+ 
+ /* SM6225 MDSS (DT qcom,mdss_mdp mdp_phys 0x5e00000), as Topaz drives it: SSPP VIG0, CTL0. */
+ #define SWEET_MDP_VIG0          0x05e05000
+@@ -177,6 +179,7 @@ public:
+ 	uint64_t      fBlackPhys;
+ 	void          scanFrom(uint64_t pa, uint32_t stride, SweetSurface *s);
+ 	bool          directPresent(const uint8_t *rec, SweetSurface **surfaces);
++	void          thumbnail(const char *tag);
+ 	bool          composeLayers(const uint8_t *rec, SweetSurface **surfaces);
+ 	/*
+ 	 * Panel commands over DSI0 (Topaz 0104/0106/0143; DT qcom,mdss_dsi0_ctrl 0x5e94000,
+@@ -299,6 +302,9 @@ AppleCLCD::start(IOService *provider)
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
+ 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
++	if (fPixels != 0 && fLock != NULL) {
++		gShotFB = this;
++	}
+ 	fWorkLoop = IOWorkLoop::workLoop();
+ 	{
+ 		int direct = 1;
+@@ -1287,6 +1293,60 @@ AppleCLCD::composeLayers(const uint8_t *rec, SweetSurface **surfaces)
+ 	return true;
+ }
+ 
++/*
++ * 0177: what the panel shows now, in the console log: 60x133 points, 4 hex digits each (RGB565), a line a row
++ * ("SPES SHOT tag row ..."; tools/spes-shots.py makes pictures of them).
++ */
++#define SHOT_W 60
++#define SHOT_H 133
++void
++AppleCLCD::thumbnail(const char *tag)
++{
++	uint16_t *px = (uint16_t *)IOMalloc(SHOT_W * SHOT_H * 2);
++	if (px == NULL) {
++		return;
++	}
++	IOLockLock(fLock);
++	SweetSurface *s = fDirect && fScanPhys != fBootSrc && fScanPhys != fBlackPhys ? fScanned[0] : NULL;
++	uintptr_t base = s != NULL ? s->kernelAddress() : 0;
++	uint32_t stride = fRowBytes, id = s != NULL ? s->id : 0;
++	if (base != 0) {
++		stride = s->bytesPerRow;
++		base += (uintptr_t)s->offset + (uintptr_t)fOffY * stride + (uintptr_t)fOffX * 4;
++	} else {
++		base = fPixels;
++	}
++	for (uint32_t y = 0; y < SHOT_H; y++) {
++		for (uint32_t x = 0; x < SHOT_W; x++) {
++			uintptr_t at = base + (uintptr_t)(y * fHeight / SHOT_H + 6) * stride + (x * fWidth / SHOT_W + 8) * 4;
++			__asm__ volatile ("dc civac, %0; dsb sy" : : "r" (at) : "memory");
++			uint32_t c = *(volatile uint32_t *)at;
++			px[y * SHOT_W + x] = (uint16_t)(((c >> 8) & 0xf800) | ((c >> 5) & 0x07e0) | ((c >> 3) & 0x1f));
++		}
++	}
++	IOLockUnlock(fLock);
++	static const char hex[] = "0123456789abcdef";
++	char row[SHOT_W * 4 + 1];
++	for (uint32_t y = 0; y < SHOT_H; y++) {
++		for (uint32_t x = 0; x < SHOT_W; x++) {
++			for (uint32_t k = 0; k < 4; k++) {
++				row[x * 4 + k] = hex[(px[y * SHOT_W + x] >> (12 - 4 * k)) & 15];
++			}
++		}
++		row[SHOT_W * 4] = 0;
++		IOLog("\nSPES SHOT %s %u %s\n", tag, y, row);
++	}
++	IOLog("SPES SHOT %s done: surface %u, %u direct and %u copied frames\n", tag, id, fDirectFrames, fCopiedFrames);
++	IOFree(px, SHOT_W * SHOT_H * 2);
++}
++extern "C" void
++sweet_fb_thumbnail(const char *tag)
++{
++	if (gShotFB != NULL) {
++		gShotFB->thumbnail(tag);
++	}
++}
++
+ /* With fLock held. VIG0 fetches from pa at the next vsync; s (retained here) stays alive two flips. */
+ void
+ AppleCLCD::scanFrom(uint64_t pa, uint32_t stride, SweetSurface *s)
