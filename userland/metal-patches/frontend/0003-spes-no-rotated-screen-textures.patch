@@ -1,0 +1,34 @@
+spes: landscape apps were invisible: turn off CoreAnimation's rotated screen textures, which this GPU does not have
+
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -1682,10 +1682,29 @@
+  if(!handle){NBLOG(@"native-metal: texture refused: %@",lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;return (id<MTLTexture>)texture;
+ }
++// spes: CoreAnimation draws a landscape frame into a portrait screen buffer through a texture with width and height swapped and
++// setRotation:3, which only Apple's GPUs have; refused here, the screen kept its last picture while a landscape app ran. It does not
++// ask for that where its framebuffer compression is on, and then turns the frame itself, so say so in that one switch. The switch
++// alone compresses nothing here: compressed formats also need CADeviceUseCompression (off, or this one would have come up on).
++// Offsets are 20H392's QuartzCore; the code around them is compared first, any other build is left alone.
++static void noRotatedScreenTextures() {
++ static std::atomic<bool> done{false};if(done.load(std::memory_order_relaxed))return;
++ Dl_info info;void *known=dlsym(RTLD_DEFAULT,"CACurrentMediaTime");
++ if(!known || !dladdr(known,&info) || !info.dli_fbase){done=true;return;}
++ char *base=(char *)info.dli_fbase;
++ const struct {uint32_t at,code;} expect[]={{0x246dfc,0xf02a4974},{0x246e00,0x390fe288},{0xc3014,0xd02a5588},{0xc3018,0x394fe114}};
++ for(const auto &e:expect)if(*(const uint32_t *)(base+e.at)!=e.code){
++  done=true;NBLOG(@"native-metal: another QuartzCore: rotated screen textures left on");return;
++ }
++ if(*(volatile long *)(base+0x54b74610)!=-1)return;      // its dispatch_once has not run: it would overwrite the switch
++ *(volatile uint8_t *)(base+0x54b753f8)=1;done=true;
++ NBLOG(@"native-metal: rotated screen textures off (CoreAnimation turns landscape frames itself)");
++}
+ // The surface's pages are the texels: its mapping in this process is imported without a copy (pinned by the kernel, mapped into the GPU's
+ // 4 KiB context by Turnip), so every process that imports the surface renders and samples the same memory.
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane {
+  if(!surface || !d || plane || IOSurfaceGetPlaneCount(surface))return nil;
++ noRotatedScreenTextures();
+  void *base=IOSurfaceGetBaseAddress(surface);const size_t page=(size_t)getpagesize(),allocation=IOSurfaceGetAllocSize(surface);
+  if(!page || (page&(page-1)) || !base || ((uintptr_t)base&(page-1)) || !allocation || allocation>SIZE_MAX-(page-1))return nil;
+  const size_t bytes=(allocation+page-1)&~(page-1);

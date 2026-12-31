@@ -17,7 +17,7 @@ case "$profile" in
     gpu-control|gpu-halt|gpu-setup|gpu-run|gpu-display|gpu-bridge|gpu-repeat|gpu-remap|gpu-buffers)
         mode=1; [ "$profile" != gpu-halt ] || mode=2
         case "$profile" in gpu-setup|gpu-run|gpu-display|gpu-bridge|gpu-repeat|gpu-remap|gpu-buffers) mode=0 ;; esac
-        extra=" spestouchprobe=1 spesgpuprobe=1 spesrpmprobe=1 spesgpuhalt=$mode sweettouchdelay=5"
+        extra=" spestouchprobe=1 spesgpuprobe=1 spesrpmprobe=1 spesgpuhalt=$mode sweettouchdelay=5 sweettouchdiag=3"
         case "$profile" in gpu-run|gpu-display|gpu-bridge|gpu-repeat|gpu-remap|gpu-buffers) extra="$extra spesgpurun=1" ;; esac
         case "$profile" in gpu-display|gpu-bridge|gpu-repeat|gpu-remap|gpu-buffers) extra="$extra spesgpudisplay=1" ;; esac
         case "$profile" in gpu-bridge|gpu-repeat|gpu-remap|gpu-buffers) extra="$extra spesgpuib=1" ;; esac
@@ -26,7 +26,7 @@ case "$profile" in
         [ "$profile" != gpu-buffers ] || extra="$extra spesgpubuffers=1"
         touch=1 # GPU diagnostics run inside the existing touch worker.
         name="spes-$profile" ;;
-    wifi) extra=' spestouchprobe=1 modem=1 wifi=1 modem_watch=30 sweettouchdelay=5'; touch=1; name=spes-wifi-probe ;;
+    wifi) extra=' spestouchprobe=1 modem=1 wifi=1 modem_watch=30 sweettouchdelay=5 sweettouchdiag=3'; touch=1; name=spes-wifi-probe ;;
     *) echo "Unknown diagnostic profile: $profile" >&2; exit 2 ;;
 esac
 kernel=$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$1")

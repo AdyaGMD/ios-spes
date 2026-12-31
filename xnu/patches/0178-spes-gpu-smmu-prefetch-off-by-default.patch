@@ -1,0 +1,20 @@
+spes: the GPU SMMU's deep prefetch is off unless asked for
+
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 8ef7189..c784241 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -1736,10 +1736,11 @@ spes_glink_rpm_probe(void)
+ 	/*
+ 	 * CB0_ACTLR (0176): the live FDT's qcom,actlr = <0 0x3ff 0x30b> on this SMMU: shared TLB, and translations
+ 	 * fetched ahead (+15, deep). Without it the GPU waits for a page table walk at every new 4 KiB of a linear surface.
+-	 * spesgpu_actlr=0 leaves the register as the firmware left it.
++	 * Off unless asked for (spesgpu_actlr=0x30b): it gained nothing measurable, and the one permission fault
++	 * seen while the home screen drew came with it (0178).
+ 	 */
+ 	{
+-		uint32_t actlr = 0x30bu, was = touch_rd(smmu, context + 0x04u);
++		uint32_t actlr = 0, was = touch_rd(smmu, context + 0x04u);
+ 		(void)PE_parse_boot_argn("spesgpu_actlr", &actlr, sizeof(actlr));
+ 		if (actlr) {
+ 			touch_wr(smmu, context + 0x04u, actlr);

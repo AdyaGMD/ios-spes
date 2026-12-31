@@ -1,0 +1,157 @@
+spes: the GPU does not draw into the screen buffer the panel shows while the next frame is queued (flashing)
+
+Turnip names both of CoreAnimation's screen buffers in every submission, so a finished frame was shown only after the
+one after it was drawn, into the buffer on the panel. A submission naming a shown buffer waits for the flip
+(spesoffpanel=0: as before).
+
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index eeef5ad..819ce48 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -1139,6 +1139,26 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 		ret = kIOReturnVMError;
+ 		goto out;
+ 	}
++	{
++		/* 0179: not into what the panel shows while the frame after it is queued */
++		SweetSurface * screens[4];
++		uint32_t shown = 0;
++
++		IOLockLock(gGPULock);
++		for (uint32_t i = 0; i < request->nr_bos && shown < 4; i++) {
++			struct gpu_buffer * b = buffer(bos[i].handle);
++
++			if (b != NULL && b->surface != NULL && b->surface->scanoutPhys != 0) {
++				b->surface->retain();
++				screens[shown++] = b->surface;
++			}
++		}
++		IOLockUnlock(gGPULock);
++		for (uint32_t i = 0; i < shown; i++) {
++			SweetSurfaceWaitOffPanel(screens[i], 700);
++			screens[i]->release();
++		}
++	}
+ 	IOLockLock(gGPULock);
+ 	/*
+ 	 * The GPU reads memory and writes memory. What this processor's cache holds of an IOSurface
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index e8bd96a..de5be09 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -180,6 +180,10 @@ public:
+ 	void          scanFrom(uint64_t pa, uint32_t stride, SweetSurface *s);
+ 	bool          directPresent(const uint8_t *rec, SweetSurface **surfaces);
+ 	void          thumbnail(const char *tag);
++	void          waitOffPanel(SweetSurface *s, uint32_t milliseconds);
++	uint64_t      fFlipCount;     /* 0179: the vsync count when the last flip was asked for (it happens at the next) */
++	uint32_t      fOffWaits, fOffLate;
++	uint64_t      fOffTime;
+ 	bool          composeLayers(const uint8_t *rec, SweetSurface **surfaces);
+ 	/*
+ 	 * Panel commands over DSI0 (Topaz 0104/0106/0143; DT qcom,mdss_dsi0_ctrl 0x5e94000,
+@@ -723,6 +727,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		fb->armVsync(sender);
+ 		return;
+ 	}
++	IOLockWakeup(fb->fLock, &fb->fFlipCount, false);
+ 	if (fb->fDirty && (count % fb->fFlushTicks) == 0) {
+ 		fb->fPresentReady = true;
+ 		IOLockWakeup(fb->fLock, &fb->fPresentReady, true);
+@@ -978,11 +983,56 @@ AppleCLCD::presenter()
+ 			fPresentReady = false;
+ 			fMissed = 0;
+ 			IOLockWakeup(fLock, &fDirty, false);
++			IOLockWakeup(fLock, &fFlipCount, false);
+ 		}
+ 		IOLockUnlock(fLock);
+ 	}
+ }
+ 
++/*
++ * 0179: before the GPU gets work that names a screen buffer. CoreAnimation draws into two in turn and starts on the
++ * other one as soon as it has handed one over, but that other one is what the panel shows until the new one is up:
++ * it was cleared and drawn again in full view (flashing), and, as Turnip names every buffer in every submission, the
++ * new frame itself then waited for that drawing. So: while s is on the panel and another frame is queued, or was
++ * replaced but the replacement only takes effect at the next vsync, the program waits here. Nothing queued means it
++ * draws into the shown buffer on purpose: no wait.
++ */
++void
++AppleCLCD::waitOffPanel(SweetSurface *s, uint32_t milliseconds)
++{
++	AbsoluteTime deadline;
++	uint64_t began = mach_absolute_time(), ns = 0;
++	bool waited = false, late = false;
++
++	clock_interval_to_deadline(milliseconds, kMillisecondScale, &deadline);
++	IOLockLock(fLock);
++	for (;;) {
++		bool queued = fDirty;
++		for (unsigned i = 0; i < SWEET_FB_LAYERS; i++) {
++			if (fPendingSurfaces[i] == s) {
++				queued = false;
++			}
++		}
++		bool shown = s == fScanned[0] && queued;
++		bool leaving = s == fScanned[1] && s != fScanned[0] && fVsyncCount <= fFlipCount;
++		if (!fDirect || fPowerOff || late || (!shown && !leaving)) {
++			break;
++		}
++		waited = true;
++		late = IOLockSleepDeadline(fLock, &fFlipCount, deadline, THREAD_UNINT) == THREAD_TIMED_OUT;
++	}
++	if (waited) {
++		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
++		fOffTime += ns;
++		fOffLate += late;
++		if (++fOffWaits <= 3 || (fOffWaits % 300) == 0) {
++			IOLog("SWEET FB: %u waits for a screen buffer to leave the panel, %llu us each, %u gave up\n",
++			    fOffWaits, fOffTime / 1000 / fOffWaits, fOffLate);
++		}
++	}
++	IOLockUnlock(fLock);
++}
++
+ /* [compose] One panel row of a frame made of several layers (tested on the host by
+  * tests/test_fb_compose.py, which compiles the code between the two markers). */
+ struct sweet_fb_layer {
+@@ -1339,6 +1389,18 @@ AppleCLCD::thumbnail(const char *tag)
+ 	IOLog("SPES SHOT %s done: surface %u, %u direct and %u copied frames\n", tag, id, fDirectFrames, fCopiedFrames);
+ 	IOFree(px, SHOT_W * SHOT_H * 2);
+ }
++void
++SweetSurfaceWaitOffPanel(SweetSurface *surface, uint32_t milliseconds)
++{
++	static int on = -1;
++	if (on < 0) {
++		on = 1;
++		(void)PE_parse_boot_argn("spesoffpanel", &on, sizeof(on));
++	}
++	if (on && gShotFB != NULL) {
++		gShotFB->waitOffPanel(surface, milliseconds);
++	}
++}
+ extern "C" void
+ sweet_fb_thumbnail(const char *tag)
+ {
+@@ -1357,6 +1419,7 @@ AppleCLCD::scanFrom(uint64_t pa, uint32_t stride, SweetSurface *s)
+ 	fCtl0[SWEET_CTL_FLUSH / 4] = SWEET_CTL_FLUSH_VIG0;
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	fScanPhys = pa;
++	fFlipCount = fVsyncCount;
+ 	if (s != NULL) {
+ 		s->retain();
+ 	}
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 2fa2e24..3e66824 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -85,6 +85,8 @@ void sweet_scanout_set_geometry(uint32_t width, uint32_t height);
+ 
+ /* Whether the GPU is done with the surface's pixels, waiting up to that long (RedwoodGPU.cpp). */
+ bool SweetSurfaceDrawn(SweetSurface *surface, uint64_t milliseconds);
++/* 0179: returns once the panel no longer shows the surface while a newer frame is queued (SweetFramebuffer.cpp). */
++void SweetSurfaceWaitOffPanel(SweetSurface *surface, uint32_t milliseconds);
+ extern uint32_t gSweetSurfGPUWait;     /* 0174 */
+ 
+ #endif /* SWEET */

@@ -38,6 +38,10 @@ PY
   find "$src" -name '*.orig' -delete
   touch "$src/.spes-gles"
 fi
+for p in "$root"/userland/gles-patches/mesa/*.patch; do      # Mesa itself, once each
+  if patch -p1 -R --dry-run -s -f -d "$src" < "$p" >/dev/null 2>&1; then continue; fi
+  patch -s -p1 --batch --no-backup-if-mismatch -d "$src" < "$p"; echo "mesa: spes $(basename "$p")"
+done
 t="$src/src/gallium/targets/negronigl"; mkdir -p "$t"
 rsync -a --checksum --delete --exclude mesa-patches --exclude '*.md' "$ngl/" "$t/"
 for p in "$root"/userland/gles-patches/*.patch; do patch -s -p1 --batch --no-backup-if-mismatch -d "$t" < "$p"; echo "negronigl: spes $(basename "$p")"; done

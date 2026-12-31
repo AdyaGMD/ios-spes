@@ -4,8 +4,8 @@ import re, struct, sys, zlib
 W, H, Z = 60, 133, 5
 log = open(sys.argv[1], 'rb').read().decode('latin-1')
 shots = {}
-for tag, y, row in re.findall(r'SPES SHOT (\S+) (\d+) ([0-9a-f]{%d})' % (W * 4), log):
-    shots.setdefault(tag, {})[int(y)] = [int(row[i:i + 4], 16) for i in range(0, W * 4, 4)]
+for tag, y, row in re.findall(r'SPES SHOT (\S+) (\d+) ([0-9a-f]{%d,})' % (W * 4 - 16), log):
+    shots.setdefault(tag, {})[int(y)] = [int(row.ljust(W * 4, '0')[i:i + 4], 16) for i in range(0, W * 4, 4)]   # the console cuts at 255
 if not shots:
     sys.exit('no SPES SHOT lines')
 def rgb(c):
