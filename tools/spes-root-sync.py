@@ -85,8 +85,9 @@ def pull(p):
             for i, n in enumerate(part):
                 f.seek(n * MIB)
                 f.write(data[i * MIB:(i + 1) * MIB])
-    if local_sums(p) != theirs:
+    if differ and local_sums(p) != theirs:
         sys.exit('the copy does not match the phone')
+    p.with_suffix('.sums').write_bytes(b'\n'.join(theirs))     # install() need not read OLD again
     print(f'{p} now matches the phone (all {COUNT} blocks)')
 
 
@@ -107,8 +108,10 @@ def send(payload, write):
 def install(old, new, d, write):
     sized(old)
     sized(new)
+    kept = old.with_suffix('.sums')
+    fresh = kept.is_file() and kept.stat().st_mtime >= old.stat().st_mtime
     with ThreadPoolExecutor() as pool:
-        a, b = pool.map(local_sums, (old, new))
+        a, b = pool.map(lambda p: kept.read_bytes().split() if p == old and fresh else local_sums(p), (old, new))
     differ = [i for i in range(COUNT) if a[i] != b[i]]
     d.mkdir(parents=True)
     with old.open('rb') as o, new.open('rb') as n, (d / 'forward').open('wb') as fw, (d / 'rollback').open('wb') as rb:

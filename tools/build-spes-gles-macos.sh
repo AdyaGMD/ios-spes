@@ -42,8 +42,9 @@ t="$src/src/gallium/targets/negronigl"; mkdir -p "$t"
 rsync -a --delete --exclude mesa-patches --exclude '*.md' "$ngl/" "$t/"
 for f in xf86drm.h negroni_drm.c negroni_drm.h ngl_abi.h; do cp "$ngl/drm/$f" "$src/src/redwood-drm/"; done
 cp "$ngl/log.c" "$src/src/redwood-drm/log.c"
-sed -i '' -e 's/FD730/FD610/g' -e 's/freedreno A730/freedreno A610/' "$t/negronigl.c"
-grep -q 'strstr(renderer, "FD610")' "$t/negronigl.c"
+sed -i '' -e 's/FD730/FD610/g' -e 's/freedreno A730/freedreno A610/' \
+  -e 's/setenv("FD_MESA_DEBUG", "sysmem", 0)/setenv("FD_MESA_DEBUG", "sysmem,noubwc", 0)/' "$t/negronigl.c"   # as xnu/graphics/spes_gl_preflight.c
+grep -q 'strstr(renderer, "FD610")' "$t/negronigl.c"; grep -q '"sysmem,noubwc", 0' "$t/negronigl.c"
 export PATH="$root/research/mesa-build/venv/bin:/opt/homebrew/opt/bison/bin:$PATH"
 cat > "$b/cross.ini" <<INI
 [binaries]
