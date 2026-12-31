@@ -1,0 +1,200 @@
+spes: an unattended boot that panics or hangs is reset into Fastboot by the watchdog, and the end of its log is kept in ramoops
+
+diff --git a/bsd/dev/spes_autotest.c b/bsd/dev/spes_autotest.c
+index 47c4394..51565c6 100644
+--- a/bsd/dev/spes_autotest.c
++++ b/bsd/dev/spes_autotest.c
+@@ -14,6 +14,10 @@
+  * SOFT_RB_SPARE and IMEM's restart_reason, a hard reset set up for PS_HOLD, then PS_HOLD dropped. The
+  * reason is written when the timer is armed, so that a forced reset of a hung boot (power key held)
+  * should reach Fastboot too.
++ *
++ * 0187: a boot that panics or hangs ends in Fastboot as well. The chip's watchdog (qcom,wdt@f017000, 32765 Hz) resets
++ * the phone when nobody has written to it for 25 s: a thread does so every 2 s, but not for longer than 40 s after the
++ * boot should have ended. The end of the log stays in memory for the recovery (spes_ramoops_start, sweet_ufs.c).
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -37,6 +41,7 @@ extern bool sweet_pon_update(uint8_t reg, uint8_t mask, uint8_t value);
+ /* sweet_ufs.c: write the console log out now; true when it is on the disk */
+ extern bool sweet_log_flush_now(void);
+ void spes_autotest_init(void);
++extern void spes_ramoops_start(void);
+ /* SweetFramebuffer.cpp: the picture on the panel, small, into the log */
+ extern void sweet_fb_thumbnail(const char *tag);
+ 
+@@ -45,6 +50,14 @@ extern void sweet_fb_thumbnail(const char *tag);
+ #define AUTO_REASON_BOOTLOADER  0x77665500u
+ #define AUTO_PSHOLD_PA          0x0440b000u
+ 
++#define AUTO_WDT_PA             0x0f017000u
++#define AUTO_WDT_RST            (0x04u / 4)
++#define AUTO_WDT_EN             (0x08u / 4)
++#define AUTO_WDT_BARK           (0x10u / 4)
++#define AUTO_WDT_BITE           (0x14u / 4)
++#define AUTO_WDT_HZ             32765u
++#define AUTO_WDT_SECS           25u
++
+ #define PON_SUBTYPE             0x05u
+ #define PON_PS_HOLD_RST_CTL     0x5au
+ #define PON_PS_HOLD_RST_CTL2    0x5bu
+@@ -162,6 +175,36 @@ auto_until(uint32_t t)
+ 	}
+ }
+ 
++static volatile uint32_t *auto_wdt;
++
++static void
++auto_wdt_write(uint32_t reg, uint32_t value)
++{
++	auto_wdt[reg] = value;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++auto_wdt_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint32_t end = auto_uptime() + auto_secs + 40;
++
++	(void)auto_scm(0x0110, 2, 0, 0);        /* BOOT/SET_DLOAD_MODE: a reset is a reset, no memory download */
++	(void)auto_scm(0x0109, 2, 1, 0);        /* BOOT/WDOG_DEBUG_BOOT_PART: no debug image */
++	auto_wdt_write(AUTO_WDT_EN, 0);
++	auto_wdt_write(AUTO_WDT_BARK, AUTO_WDT_SECS * AUTO_WDT_HZ);
++	auto_wdt_write(AUTO_WDT_BITE, AUTO_WDT_SECS * AUTO_WDT_HZ);
++	auto_wdt_write(AUTO_WDT_RST, 1);
++	auto_wdt_write(AUTO_WDT_EN, 1);
++	printf("SPES AUTO: watchdog on, %u s\n", AUTO_WDT_SECS);
++	while (auto_uptime() < end) {
++		auto_wdt_write(AUTO_WDT_RST, 1);
++		auto_sleep(2000);
++	}
++	printf("SPES AUTO: the boot did not end in time, leaving it to the watchdog\n");
++	(void)thread_terminate(current_thread());
++}
++
+ static void
+ auto_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -213,6 +256,11 @@ spes_autotest_init(void)
+ 	}
+ 	(void)PE_parse_boot_argn("spesautot0", &auto_t0, sizeof(auto_t0));
+ 	auto_secs = MAX(20u, MIN(auto_secs, 3600u));
++	spes_ramoops_start();
++	auto_wdt = (volatile uint32_t *)ml_io_map(AUTO_WDT_PA, 0x1000);
++	if (auto_wdt != NULL && kernel_thread_start(auto_wdt_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
+ 	if (kernel_thread_start(auto_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 3a50e86..6ed4817 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -824,6 +824,37 @@ static int sweet_log_chan;
+ static uint32_t sweet_log_secs = SWEET_LOG_SECS;
+ static uint64_t _Atomic sweet_log_flushed;
+ 
++/*
++ * spes 0187: for an unattended boot the end of the log is also kept where the phone's Linux keeps its own (its device
++ * tree: ramoops@5D000000, 4 MiB, console-size 1 MiB behind 1 MiB of records), in the format of Linux's ram_core.c. A
++ * warm reset leaves it there, and the recovery shows it as /sys/fs/pstore/console-ramoops*: what was printed after the
++ * last write to the disk, a panic for one.
++ */
++#define SPES_RAMOOPS_PA         0x5d100000u
++#define SPES_RAMOOPS_SIZE       0x100000u
++#define SPES_RAMOOPS_SIG        0x43474244u
++#define SPES_RAMOOPS_DATA       (SPES_RAMOOPS_SIZE - 12u)
++extern vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
++static volatile uint32_t *spes_ramoops;         /* signature, start, size, then the text */
++void spes_ramoops_start(void);
++void spes_panic_note(const char *fmt, va_list *args, unsigned long caller);
++
++static void
++spes_ramoops_add(uint64_t at, const char *c, uint32_t size)
++{
++	volatile uint32_t *head = spes_ramoops;
++	if (head == NULL) {
++		return;
++	}
++	volatile char *text = (volatile char *)(head + 3);
++	for (uint32_t i = 0; i < size; i++) {
++		text[(at + i) % SPES_RAMOOPS_DATA] = c[i];
++	}
++	__asm__ volatile ("dmb osh" ::: "memory");
++	head[1] = (uint32_t)((at + size) % SPES_RAMOOPS_DATA);
++	head[2] = (uint32_t)MIN(at + size, (uint64_t)SPES_RAMOOPS_DATA);
++}
++
+ /* Called for all console output, any context: never blocks. */
+ void sweet_log_append(const char *c, int size);
+ 
+@@ -837,6 +868,44 @@ sweet_log_append(const char *c, int size)
+ 	for (int i = 0; i < size; i++) {
+ 		sweet_log_ring[(at + (uint64_t)i) % SWEET_LOG_SIZE] = c[i];
+ 	}
++	spes_ramoops_add(at, c, (uint32_t)size);
++}
++
++void
++spes_ramoops_start(void)
++{
++	volatile uint32_t *head = (volatile uint32_t *)ml_io_map_wcomb(SPES_RAMOOPS_PA, SPES_RAMOOPS_SIZE);
++	if (head == NULL) {
++		return;
++	}
++	/* what was printed so far: less than the ring holds this early in a boot */
++	uint64_t total = MIN(os_atomic_load(&sweet_log_total, relaxed), (uint64_t)SWEET_LOG_SIZE);
++	head[0] = SPES_RAMOOPS_SIG;
++	head[1] = head[2] = 0;
++	spes_ramoops = head;
++	for (uint64_t at = total > SPES_RAMOOPS_DATA ? total - SPES_RAMOOPS_DATA : 0; at < total; at++) {
++		spes_ramoops_add(at, &sweet_log_ring[at], 1);
++	}
++}
++
++/* From panic_trap_to_debugger(), before anything that can hang: the reason, where the next boot can read it. */
++void
++spes_panic_note(const char *fmt, va_list *args, unsigned long caller)
++{
++	static char note[700];
++	static uint32_t _Atomic noted;
++	if (spes_ramoops == NULL || os_atomic_inc_orig(&noted, relaxed) != 0) {
++		return;
++	}
++	va_list copy;
++	int n = snprintf(note, sizeof(note), "\nSPES PANIC (caller %#lx): ", VM_KERNEL_UNSLIDE(caller));
++	va_copy(copy, *args);
++	(void)vsnprintf(note + n, sizeof(note) - (size_t)n - 1, fmt, copy);
++	va_end(copy);
++	n = (int)strlen(note);
++	note[n++] = '\n';
++	sweet_log_append(note, n);
++	__asm__ volatile ("dsb sy" ::: "memory");
+ }
+ 
+ /*
+diff --git a/osfmk/arm64/sweet_early.h b/osfmk/arm64/sweet_early.h
+index d7a25f2..106cd5c 100644
+--- a/osfmk/arm64/sweet_early.h
++++ b/osfmk/arm64/sweet_early.h
+@@ -10,6 +10,7 @@
+ void sweet_early_mark(unsigned int stage, const char *label);
+ void sweet_early_putc(char c);
+ void sweet_early_panic(const char *fmt, va_list *args);
++void spes_panic_note(const char *fmt, va_list *args, unsigned long caller); /* bsd/dev/sweet_ufs.c */
+ void sweet_early_relocate(uint64_t base);
+ void sweet_early_disable(void);
+ #else
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 437adb1..c7ab9f0 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1075,6 +1075,7 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ #if defined(SWEET)
+ 	/* No CPU/thread/debugger state is required for this first panic copy. */
+ 	sweet_early_panic(panic_format_str, panic_args);
++	spes_panic_note(panic_format_str, panic_args, panic_caller);
+ #endif
+ 
+ #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)

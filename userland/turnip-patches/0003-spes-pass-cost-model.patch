@@ -1,0 +1,131 @@
+spes: GMEM or sysmem for each pass by times measured on an Adreno 610, instead of GMEM for every pass in raster order.
+
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -52,6 +52,8 @@
+ 
+ /* How many last renderpass stats are taken into account. */
+ #define MAX_HISTORY_RESULTS 5
++
++static void spes_cost_init(void);
+ /* For how many submissions we store renderpass stats. */
+ #define MAX_HISTORY_LIFETIME 128
+ 
+@@ -412,6 +414,7 @@
+ tu_autotune_init(struct tu_autotune *at, struct tu_device *dev)
+ {
+    at->enabled = true;
++   spes_cost_init();
+    at->device = dev;
+    at->ht = _mesa_hash_table_create(NULL,
+                                     renderpass_key_hash,
+@@ -535,6 +538,79 @@
+    /* sample count times drawcall_bandwidth_per_sample */
+    return (uint64_t)avg_renderpass_sample_count *
+       state->rp.drawcall_bandwidth_per_sample_sum / state->rp.drawcall_count;
++}
++
++/*
++ * spes (Adreno 610, 128 KiB of tile memory, one CCU): what a pass costs in each mode, from times measured on the phone
++ * with vkbench at 1125x2436. Upstream compares bytes and sends every pass in raster order to GMEM: CoreAnimation's
++ * passes all are, most redraw a corner of the screen, and a frame in GMEM then went through hundreds of tiles for each
++ * (61-98 ms); all in sysmem, blending into the linear screen costs three to nine times what it does in a tile (58 ms).
++ * Times are in picoseconds a pixel, and nanoseconds a tile. TU_SPES_TUNE="a,b,..." replaces them in this order;
++ * TU_SPES_TUNE_LOG=FILE writes a line for every pass.
++ */
++static struct {
++   int layer_linear, layer_tiled, layer_ubwc; /* a sample blended into memory, beyond the same in a tile */
++   int clear_linear, clear_tiled, clear_ubwc; /* sysmem only */
++   int load_linear, load_tiled, load_ubwc;    /* GMEM only, of the tiles drawn to */
++   int store_linear, store_tiled, store_ubwc;
++   int tile, tile_draw;                       /* a tile, and a draw in it */
++} spes_cost = {
++   2100, 950, 290,  640, 580, 250,  700, 600, 300,  700, 600, 260,  8000, 150,
++};
++static FILE *spes_log;
++
++static void
++spes_cost_init(void)
++{
++   const char *tune = getenv("TU_SPES_TUNE"), *log = getenv("TU_SPES_TUNE_LOG");
++   int *value = &spes_cost.layer_linear;
++   for (unsigned i = 0; tune && *tune && i < sizeof(spes_cost) / sizeof(int); i++) {
++      value[i] = atoi(tune);
++      tune = strchr(tune, ',');
++      tune = tune ? tune + 1 : NULL;
++   }
++   if (log && *log)
++      spes_log = fopen(log, "a");
++}
++
++static bool
++spes_use_bypass(const struct tu_cmd_buffer *cmd, bool known, uint32_t avg_samples)
++{
++   const struct tu_render_pass *pass = cmd->state.pass;
++   const struct tu_tiling_config *tiling = cmd->state.tiling;
++   const uint64_t draws = cmd->state.rp.drawcall_count;
++   const uint64_t pixels = get_render_pass_pixel_count(cmd);
++   const uint64_t samples = known ? avg_samples : pixels * MIN2(draws, 4) / 2;
++   const uint64_t tiles = (uint64_t) tiling->tile_count.width * tiling->tile_count.height;
++   /* tiles without geometry are neither loaded nor stored if the hardware sorts the draws into tiles */
++   const uint64_t touched = tiling->binning && pass->has_cond_load_store ? MIN2(pixels, samples + samples / 4) : pixels;
++   uint64_t sysmem = 0, gmem = 1000 * tiles * (spes_cost.tile + draws * spes_cost.tile_draw);
++
++   for (uint32_t i = 0; i < pass->attachment_count; i++) {
++      const struct tu_render_pass_attachment *att = &pass->attachments[i];
++      const struct tu_image *image = cmd->state.attachments[i]->image;
++      const unsigned kind = image->ubwc_enabled ? 2 : image->layout[0].tile_mode == TILE6_LINEAR ? 0 : 1;
++      if (att->clear_mask)
++         sysmem += pixels * (&spes_cost.clear_linear)[kind];
++      if (att->load)
++         gmem += touched * (&spes_cost.load_linear)[kind];
++      if (att->store) {
++         gmem += (att->clear_mask ? pixels : touched) * (&spes_cost.store_linear)[kind];
++         sysmem += samples * (&spes_cost.layer_linear)[kind];
++      }
++   }
++   if (spes_log) {
++      static uint32_t lines;
++      const struct tu_image *first = pass->attachment_count ? cmd->state.attachments[0]->image : NULL;
++      fprintf(spes_log, "%ux%u %s att %u draws %u samples %u%s tiles %u bin %d sysmem %u us gmem %u us -> %s\n",
++              cmd->state.render_area.extent.width, cmd->state.render_area.extent.height,
++              !first ? "-" : first->ubwc_enabled ? "ubwc" : first->layout[0].tile_mode == TILE6_LINEAR ? "linear" : "tiled",
++              pass->attachment_count, (unsigned) draws, (unsigned) samples, known ? "" : " guessed", (unsigned) tiles,
++              tiling->binning, (unsigned) (sysmem / 1000000), (unsigned) (gmem / 1000000), sysmem <= gmem ? "sysmem" : "gmem");
++      if (++lines % 64 == 0)
++         fflush(spes_log);
++   }
++   return sysmem <= gmem;
+ }
+ 
+ bool
+@@ -550,7 +626,8 @@
+     * SINGLE_PRIM_MODE(FLUSH), then that should cause significantly increased
+     * sysmem bandwidth (though we haven't quantified it).
+     */
+-   if (cmd_buffer->state.rp.sysmem_single_prim_mode)
++   const bool spes = cmd_buffer->device->physical_device->info->num_ccu == 1;
++   if (cmd_buffer->state.rp.sysmem_single_prim_mode && !spes)
+       return false;
+ 
+    /* If the user is using a fragment density map, then this will cause less
+@@ -586,10 +663,19 @@
+     *    frame in a loop for testing.
+     */
+    uint64_t renderpass_key = hash_renderpass_instance(pass, framebuffer, cmd_buffer);
++   if (spes) {
++      /* CoreAnimation draws many different passes into one screen: told apart by their draws */
++      renderpass_key = XXH64(&cmd_buffer->state.rp.drawcall_count,
++                             sizeof(cmd_buffer->state.rp.drawcall_count), renderpass_key);
++   }
+ 
+    *autotune_result = create_history_result(at, renderpass_key);
+ 
+    uint32_t avg_samples = 0;
++   if (spes) {
++      const bool known = get_history(at, renderpass_key, &avg_samples);
++      return spes_use_bypass(cmd_buffer, known, avg_samples);
++   }
+    if (get_history(at, renderpass_key, &avg_samples)) {
+       const uint32_t pass_pixel_count =
+          get_render_pass_pixel_count(cmd_buffer);

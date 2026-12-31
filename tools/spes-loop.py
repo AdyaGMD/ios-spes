@@ -76,7 +76,7 @@ def run(image):
           f'== {image.name}: booting; no spesauto=, Fastboot by hand', flush=True)
     boot(image)
     time.sleep(10)
-    if not wait(('fastboot',), (secs or 900) + 90, 'reset into Fastboot'):
+    if not wait(('fastboot',), (secs or 900) + 130, 'reset into Fastboot'):
         return None
     boot(RECOVERY)
     if not wait(('recovery', 'device'), 120, 'recovery'):

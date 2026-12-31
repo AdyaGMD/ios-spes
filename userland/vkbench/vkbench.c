@@ -166,7 +166,7 @@ static int bench(const char *mode)
 	OK(vkWaitForFences(dev, 1, &fence, VK_TRUE, 5000000000ull));
 
 	/* target, second attachment, blending, texture (-1 none, 0 linear, 1 optimal), ordered; layers 0 = the clear alone */
-	static const struct { int target, second, blend, tex, ordered, layers; } cases[] = {
+	static const struct { int target, second, blend, tex, ordered, layers, load, rect; } cases[] = {
 		{ 0, 0, 0, -1, 0, 0 }, { 1, 0, 0, -1, 0, 0 },
 		{ 0, 0, 0, -1, 0, LAYERS }, { 1, 0, 0, -1, 0, LAYERS },
 		{ 0, 0, 1, -1, 0, LAYERS }, { 1, 0, 1, -1, 0, LAYERS },
@@ -174,6 +174,9 @@ static int bench(const char *mode)
 		{ 0, 0, 1, 0, 0, LAYERS }, { 0, 0, 1, 1, 0, LAYERS }, { 1, 0, 1, 0, 0, LAYERS }, { 1, 0, 1, 1, 0, LAYERS },
 		{ 0, 1, 1, 1, 0, LAYERS }, { 1, 1, 1, 1, 0, LAYERS },
 		{ 0, 1, 1, 1, 1, LAYERS }, { 1, 1, 1, 1, 1, LAYERS },
+		/* as CoreAnimation goes on with a frame: keep what is there, clear the second; whole, or a square of 64 or 256 */
+		{ 0, 1, 1, 1, 1, 1, 1, 0 }, { 0, 1, 1, 1, 1, 4, 1, 0 }, { 0, 1, 1, 1, 1, 2, 1, 64 }, { 0, 1, 1, 1, 1, 2, 1, 256 },
+		{ 0, 1, 1, 1, 1, 60, 1, 256 }, { 1, 1, 1, 1, 1, 1, 1, 0 }, { 1, 1, 1, 1, 1, 4, 1, 0 }, { 1, 1, 1, 1, 1, 2, 1, 64 },
 	};
 	uint64_t clear_us[2] = { 0, 0 };
 	for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
@@ -190,6 +193,7 @@ static int bench(const char *mode)
 			    .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP };
 			VkViewport vp = { 0, 0, W, H, 0, 1 };
 			VkRect2D sc = { { 0, 0 }, { W, H } };
+			if (cases[c].rect) sc = (VkRect2D){ { 300, 700 }, { (uint32_t)cases[c].rect, (uint32_t)cases[c].rect } };
 			VkPipelineViewportStateCreateInfo vps = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
 			    .viewportCount = 1, .pViewports = &vp, .scissorCount = 1, .pScissors = &sc };
 			VkPipelineRasterizationStateCreateInfo rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1 };
@@ -213,9 +217,9 @@ static int bench(const char *mode)
 			OK(vkResetCommandPool(dev, pool, 0));
 			OK(vkBeginCommandBuffer(cb, &begin));
 			VkRenderingAttachmentInfo ra[2] = { { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = targets[cases[c].target].view,
-			    .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE },
+			    .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = cases[c].load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE },
 			    { .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = second.view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-			    .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE } };
+			    .loadOp = cases[c].load ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE } };
 			VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { W, H } }, .layerCount = 1,
 			    .colorAttachmentCount = 1u + (uint32_t)cases[c].second, .pColorAttachments = ra };
 			vkCmdBeginRendering(cb, &ri);
@@ -234,6 +238,13 @@ static int bench(const char *mode)
 			if (t < best) best = t;
 		}
 		if (!layers) clear_us[cases[c].target] = best;
+		if (cases[c].load) {
+			printf("vkbench: %s target=%s kept, second cleared, %d draws of %d: %llu us in all\n", mode,
+			    cases[c].target ? "optimal" : "linear", layers, cases[c].rect, best);
+			fflush(stdout);
+			vkDestroyPipeline(dev, pipe, NULL);
+			continue;
+		}
 		uint64_t base = clear_us[cases[c].target], each = layers ? (best > base ? best - base : 0) / (uint64_t)layers : best;
 		printf("vkbench: %s target=%s second=%d blend=%d tex=%s ordered=%d: %llu us a %s, %llu px/us\n", mode,
 		    cases[c].target ? "optimal" : "linear", cases[c].second, cases[c].blend,
