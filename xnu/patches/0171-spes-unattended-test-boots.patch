@@ -228,7 +228,7 @@ index 0000000..9739f34
 +}
 +#endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/bsd/dev/sweet_keys.c b/bsd/dev/sweet_keys.c
-index 65970f9..ce5a4d0 100644
+index 65970f9..f5cdd4c 100644
 --- a/bsd/dev/sweet_keys.c
 +++ b/bsd/dev/sweet_keys.c
 @@ -1,13 +1,14 @@
@@ -252,8 +252,8 @@ index 65970f9..ce5a4d0 100644
  	return found;
  }
  
-+static LCK_GRP_DECLARE(keys_grp, "sweet_keys");
-+static LCK_MTX_DECLARE(keys_lock, &keys_grp);
++LCK_GRP_DECLARE(keys_grp, "sweet_keys");
++LCK_MTX_DECLARE(keys_lock, &keys_grp);
 +
  static bool
 -keys_read(uint16_t apid, uint16_t addr, uint8_t *out)
