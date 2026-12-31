@@ -1,0 +1,165 @@
+spes: spesscale=2: iOS draws 750x1624 (the same 375x812 points at 2x) and the display pipe enlarges it to the panel
+
+44 % of the pixels for the GPU. Registers as Linux dpu_hw_sspp.c / dpu_hw_util.c (QSEED3 lite 3.0). Default: as before.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index de5be09..41ce484 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -52,6 +52,14 @@ static AppleCLCD *gShotFB;              /* 0177: whose picture goes to the log *
+ #define SWEET_MDP_CTL0          0x05e02000
+ #define SWEET_SSPP_SRC0_ADDR    0x14
+ #define SWEET_SSPP_SRC_YSTRIDE0 0x24
++/* 0180: sizes and scaler (QSEED3 "lite" 3.0, DT qcom,sde-qseed-type qseedv3lite at +0xa00), as Linux dpu_hw_sspp.c, dpu_hw_util.c */
++#define SWEET_SSPP_SRC_SIZE     0x00
++#define SWEET_SSPP_SRC_XY       0x08
++#define SWEET_SSPP_OUT_SIZE     0x0c
++#define SWEET_SSPP_SRC_FORMAT   0x30
++#define SWEET_SSPP_OP_MODE      0x38
++#define SWEET_SSPP_PIX_EXT      0x100
++#define SWEET_SSPP_SCALER       0xa00
+ #define SWEET_CTL_FLUSH         0x18
+ #define SWEET_CTL_FLUSH_VIG0    0x20001 /* VIG0 + CTL: latched at the next vsync */
+ /*
+@@ -181,6 +189,10 @@ public:
+ 	bool          directPresent(const uint8_t *rec, SweetSurface **surfaces);
+ 	void          thumbnail(const char *tag);
+ 	void          waitOffPanel(SweetSurface *s, uint32_t milliseconds);
++	/* 0180 (spesscale=2): fWidth x fHeight, what is drawn and fetched, is smaller than the panel; the pipe enlarges it */
++	void          enlarge(void);
++	uint32_t      fPanelW, fPanelH;
++	bool          fEnlarged;
+ 	uint64_t      fFlipCount;     /* 0179: the vsync count when the last flip was asked for (it happens at the next) */
+ 	uint32_t      fOffWaits, fOffLate;
+ 	uint64_t      fOffTime;
+@@ -299,6 +311,21 @@ AppleCLCD::start(IOService *provider)
+ 		fLogicalW = SWEET_FB_LOGICAL_W;
+ 		fLogicalH = SWEET_FB_LOGICAL_H;
+ 	}
++	/*
++	 * 0180: the same 375x812 points at 2 pixels a point (750x1624, an iPhone 11 with Display Zoom) instead of 3: 44 %
++	 * of the pixels to draw. The 720x1600 in the middle fill the panel, enlarged 1.5 times. The device tree says the
++	 * same (mkadt.py SPES_SCALE=2).
++	 */
++	fPanelW = fWidth;
++	fPanelH = fHeight;
++	int scale = 3;
++	PE_parse_boot_argn("spesscale", &scale, sizeof(scale));
++	if (scale == 2 && !native && fWidth == 1080 && fHeight == 2400) {
++		fLogicalW = 750;
++		fLogicalH = 1624;
++		fWidth = 720;
++		fHeight = 1600;
++	}
+ 	/* x rounded down to 4 pixels: the panel window must start 16-byte aligned for the MDP fetch (Topaz 0114) */
+ 	fOffX = ((int32_t)(fLogicalW - fWidth) / 2) & ~3;
+ 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
+@@ -1247,7 +1274,7 @@ AppleCLCD::present(const uint8_t *rec, SweetSurface **surfaces)
+ 	 * pointing the pipe at panel memory then showed the boot console text (all9). The pipe
+ 	 * keeps what it shows: the last direct frame, or black while the display wakes.
+ 	 */
+-	if (fDirect && fScanPhys != fBootSrc && shown) {
++	if (fDirect && (fScanPhys != fBootSrc || (fPanelW != fWidth && !fEnlarged)) && shown) {
+ 		scanFrom(fBootSrc, fBootStride, NULL);  /* copied into panel memory: show that again */
+ 	}
+ 	if (fDirect && ++fCopiedFrames <= 4) {
+@@ -1409,10 +1436,46 @@ sweet_fb_thumbnail(const char *tag)
+ 	}
+ }
+ 
++/* With fLock held, before the first frame of ours: VIG0 fetches fWidth x fHeight and fills the panel with it (bilinear). */
++void
++AppleCLCD::enlarge(void)
++{
++	if (fEnlarged || !fDirect || fPanelW == fWidth) {
++		return;
++	}
++	fEnlarged = true;
++	uint32_t size = (fHeight << 16) | fWidth, panel = (fPanelH << 16) | fPanelW;
++	volatile uint32_t *q = fVig0 + SWEET_SSPP_SCALER / 4;
++
++	IOLog("SWEET FB: pipe was: src %#x at %#x, out %#x, format %#x, op %#x, scaler version %#x op %#x\n",
++	    fVig0[SWEET_SSPP_SRC_SIZE / 4], fVig0[SWEET_SSPP_SRC_XY / 4], fVig0[SWEET_SSPP_OUT_SIZE / 4],
++	    fVig0[SWEET_SSPP_SRC_FORMAT / 4], fVig0[SWEET_SSPP_OP_MODE / 4], q[0], q[1]);
++	fVig0[SWEET_SSPP_SRC_SIZE / 4] = size;
++	fVig0[SWEET_SSPP_SRC_XY / 4] = 0;
++	fVig0[SWEET_SSPP_OP_MODE / 4] |= 1u << 31;              /* the pixel counts below apply */
++	for (uint32_t c = 0; c < 3; c++) {
++		volatile uint32_t *e = fVig0 + (SWEET_SSPP_PIX_EXT + 0x10 * c) / 4;
++		e[0] = e[1] = 0;
++		e[2] = size;
++	}
++	uint32_t stepX = (uint32_t)(((uint64_t)fWidth << 21) / fPanelW), stepY = (uint32_t)(((uint64_t)fHeight << 21) / fPanelH);
++	q[0x90 / 4] = q[0x94 / 4] = q[0x98 / 4] = q[0x9c / 4] = 0;      /* first phase */
++	q[0x10 / 4] = q[0x18 / 4] = stepX;
++	q[0x14 / 4] = q[0x1c / 4] = stepY;
++	q[0x20 / 4] = 0x02040204;                               /* preload: 4 columns, 2 rows */
++	q[0x40 / 4] = q[0x44 / 4] = size;
++	q[0x48 / 4] = panel;
++	/* on, bilinear for color and alpha, 8 bits a channel, alpha present, blended coefficients */
++	q[0x04 / 4] = (1u << 0) | (3u << 16) | (1u << 14) | (1u << 10) | (1u << 29) | (1u << 31);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	IOLog("SWEET FB: %ux%u enlarged to %ux%u by the display pipe\n", fWidth, fHeight, fPanelW, fPanelH);
++}
++
+ /* With fLock held. VIG0 fetches from pa at the next vsync; s (retained here) stays alive two flips. */
+ void
+ AppleCLCD::scanFrom(uint64_t pa, uint32_t stride, SweetSurface *s)
+ {
++	enlarge();
+ 	fVig0[SWEET_SSPP_SRC0_ADDR / 4] = (uint32_t)pa;
+ 	fVig0[SWEET_SSPP_SRC_YSTRIDE0 / 4] = stride;
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+@@ -1775,7 +1838,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		return kIOReturnSuccess;
+ 	}
+ 	case kSweetFBGetDotPitch:
+-		out[0] = SWEET_FB_DOT_PITCH;
++		out[0] = fFB->fPanelW != fFB->fWidth ? 326 : SWEET_FB_DOT_PITCH;
+ 		outCount = 1;
+ 		break;
+ 	case kSweetFBNotifications:
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index d623d95..ed4a8af 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -368,6 +368,7 @@ protected:
+ private:
+ 	IOLock *fLock;
+ 	int fLogicalW, fLogicalH, fOffX, fOffY;
++	int fWindowW, fWindowH;                 /* 0180: the part of it the 1080x2400 panel shows */
+ 	bool fDown[SWEET_TOUCH_FINGERS];
+ 	bool fEdge[SWEET_TOUCH_FINGERS];
+ 	IOFixed fX[SWEET_TOUCH_FINGERS];
+@@ -436,8 +437,18 @@ SweetHIDTouch::start(IOService *provider)
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+ 	fLogicalW = native ? 1080 : 1125;
+ 	fLogicalH = native ? 2400 : 2436;
+-	fOffX = ((fLogicalW - 1080) / 2) & ~3;   /* as SweetFramebuffer.cpp: 16-byte aligned panel window */
+-	fOffY = (fLogicalH - 2400) / 2;
++	fWindowW = 1080;
++	fWindowH = 2400;
++	int scale = 3;
++	PE_parse_boot_argn("spesscale", &scale, sizeof(scale));
++	if (scale == 2 && !native) {             /* as SweetFramebuffer.cpp */
++		fLogicalW = 750;
++		fLogicalH = 1624;
++		fWindowW = 720;
++		fWindowH = 1600;
++	}
++	fOffX = ((fLogicalW - fWindowW) / 2) & ~3;       /* as SweetFramebuffer.cpp: 16-byte aligned panel window */
++	fOffY = (fLogicalH - fWindowH) / 2;
+ 	/* The digitizer covers the main display (backboardd maps it 1:1). */
+ 	setProperty("DisplayIntegrated", kOSBooleanTrue);
+ 	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
+@@ -464,8 +475,8 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];
+ 	/* Panel pixels -> the presented 1125x2436 display (SweetFramebuffer.cpp). */
+-	IOFixed nx = (IOFixed)(((int64_t)(x + fOffX) << 16) / fLogicalW);
+-	IOFixed ny = (IOFixed)(((int64_t)(y + fOffY) << 16) / fLogicalH);
++	IOFixed nx = (IOFixed)((((int64_t)x * fWindowW / 1080 + fOffX) << 16) / fLogicalW);
++	IOFixed ny = (IOFixed)((((int64_t)y * fWindowH / 2400 + fOffY) << 16) / fLogicalH);
+ 	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
+ 	if (was == down && !moved) {
+ 		IOLockUnlock(fLock);

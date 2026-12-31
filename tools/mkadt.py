@@ -67,12 +67,16 @@ def d22ap_product(path=D22AP_ADT):
             # instead of OLED frame-synchronous brightness.
             oled = os.environ.get('MKADT_OLED')
             over = {'artwork-display-gamut': gamut}
+            if SCALE == 2:
+                over['artwork-scale-factor'] = u32(2)
             if oled is not None:
                 over['oled-display'] = u32(int(oled))
             return [(k, over.get(k, v))
                     for k, f, v in c.props if not f and k not in ('name', 'AAPL,phandle')]
     raise SystemExit(f'{path}: no /product node')
 
+# SPES_SCALE=2: 375x812 points drawn as 750x1624, enlarged by the display (kernel boot-arg spesscale=2, patch 0180).
+SCALE = int(os.environ.get('SPES_SCALE', '3'))
 u32 = lambda *v: struct.pack('<%dI' % len(v), *v)
 u64 = lambda *v: struct.pack('<%dQ' % len(v), *v)
 cstr = lambda s: s.encode() + b'\0'
@@ -118,7 +122,7 @@ def build(seed=None, qemu=False, highmem=False, device="topaz", memory=None):
         # from /chosen, the pixel size from IOMobileFramebuffer. Scale 0 makes
         # SpringBoard's FBSDisplayMode "infxinf@0x" invalid. 1080x2400 @3x =
         # 360x800 points (like iPhone X class devices).
-        ('display-scale', u32(3)),
+        ('display-scale', u32(SCALE)),
         # XNU derives IOPlatformUUID (gethostuuid) from these on arm; without
         # them CFPreferences cannot use kCFPreferencesCurrentHost (no ByHost
         # files), so e.g. DataMigration never records LastSystemVersion and
@@ -207,8 +211,8 @@ def build(seed=None, qemu=False, highmem=False, device="topaz", memory=None):
             ph(),
             ('device_type', cstr('display-subsystem')),
             ('compatible', cstr('sweet,display')),
-            ('canvas-width', u32(1125)),
-            ('canvas-height', u32(2436)),
+            ('canvas-width', u32(375 * SCALE)),
+            ('canvas-height', u32(812 * SCALE)),
         ])])
 
     fbcon = node('sweet-fbcon', [
