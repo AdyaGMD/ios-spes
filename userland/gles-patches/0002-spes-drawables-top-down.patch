@@ -1,0 +1,23 @@
+spes: drawables are drawn top-down (Geometry Dash was mirrored)
+
+--- a/view.c
++++ b/view.c
+@@ -45,6 +45,8 @@
+ 
+ #include "negronigl.h"
+ 
++extern void _mesa_spes_top_down_renderbuffer(GLuint id);        /* spes: src/mesa/main/fbobject.c */
++
+ struct ngl_nw {                 /* _CAEAGLNativeWindow function table (head only) */
+ 	uint32_t version;
+ 	uint32_t pad;
+@@ -148,6 +150,9 @@
+ 	}
+ 	/* surface.c reads the GL format from the IOSurface pixel format (format/type 0 = infer) */
+ 	bool ok = ngl_bind_surface(s, GL_RENDERBUFFER, 0, 0, 0, "renderbufferStorage");
++	if (ok) {
++		_mesa_spes_top_down_renderbuffer(rb);   /* else the picture is mirrored: CA shows the first row on top */
++	}
+ 	if ((GLuint)was != rb) {
+ 		glBindRenderbuffer(GL_RENDERBUFFER, (GLuint)was);
+ 	}

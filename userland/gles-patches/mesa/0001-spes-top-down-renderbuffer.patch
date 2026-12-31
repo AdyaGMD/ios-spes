@@ -1,0 +1,56 @@
+spes: a renderbuffer can be marked top-down (a CAEAGLLayer drawable); framebuffers drawing into it are flipped
+
+--- a/src/mesa/main/mtypes.h
++++ b/src/mesa/main/mtypes.h
+@@ -2524,6 +2524,7 @@
+    GLuint Width, Height;
+    GLuint Depth;
+    GLboolean AttachedAnytime; /**< TRUE if it was attached to a framebuffer */
++   GLboolean SpesTopDown; /**< spes: a CAEAGLLayer drawable, whose first row in memory is the top one */
+    GLubyte NumSamples;    /**< zero means not multisampled */
+    GLubyte NumStorageSamples; /**< for AMD_framebuffer_multisample_advanced */
+    GLenum16 InternalFormat; /**< The user-specified format */
+--- a/src/mesa/main/fbobject.h
++++ b/src/mesa/main/fbobject.h
+@@ -60,6 +60,9 @@
+ extern struct gl_renderbuffer *
+ _mesa_lookup_renderbuffer(struct gl_context *ctx, GLuint id);
+ 
++extern void
++_mesa_spes_top_down_renderbuffer(GLuint id);
++
+ extern struct gl_renderbuffer *
+ _mesa_lookup_renderbuffer_err(struct gl_context *ctx, GLuint id,
+                               const char *func);
+--- a/src/mesa/main/fbobject.c
++++ b/src/mesa/main/fbobject.c
+@@ -1316,6 +1316,13 @@
+ 
+    /* we're changing framebuffer fields here */
+    FLUSH_VERTICES(ctx, _NEW_BUFFERS, 0);
++
++   {
++      /* spes: drawn upside down into a drawable (as GL_FRAMEBUFFER_FLIP_Y_MESA), because CoreAnimation shows its
++       * first row at the top. Everything that depends on the orientation follows from _NEW_BUFFERS. */
++      const struct gl_renderbuffer *rb = fb->Attachment[BUFFER_COLOR0].Renderbuffer;
++      fb->FlipY = rb && rb->SpesTopDown;
++   }
+ 
+    numImages = 0;
+    fb->Width = 0;
+@@ -2743,6 +2750,15 @@
+ 
+ /** sentinal value, see below */
+ #define NO_SAMPLES 1000
++
++void
++_mesa_spes_top_down_renderbuffer(GLuint id)
++{
++   GET_CURRENT_CONTEXT(ctx);
++   struct gl_renderbuffer *rb = ctx ? _mesa_lookup_renderbuffer(ctx, id) : NULL;
++   if (rb)
++      rb->SpesTopDown = GL_TRUE;
++}
+ 
+ void
+ _mesa_renderbuffer_storage(struct gl_context *ctx, struct gl_renderbuffer *rb,
