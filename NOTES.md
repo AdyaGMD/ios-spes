@@ -1,3 +1,30 @@
+# Geometry Dash visible and right way round; flashing, GPU fault and 2x drawing in one kernel (0179-0181), 2026-12-31 (late)
+
+- OBSERVED (all55 = 0177 kernel, root b22; log 204244, seen by the user): Geometry Dash is on the panel. It was invisible
+  because CoreAnimation asks for screen textures with width and height swapped (setRotation:3) for landscape frames;
+  userland/metal-patches/frontend/0003 sets CADeviceUseFramebufferCompression so CA turns them itself.
+- It was mirrored (user). b23 = NegroniGL a21e053d: userland/gles-patches/0002 + gles-patches/mesa/0001 mark the drawable
+  top-down and set FlipY. OBSERVED upright and readable in the log's pictures (205339), not yet seen by the user.
+- Flashing on the home screen (user). Cause read in source: CA has two screen buffers (surfaces 3, 4) and draws into the
+  one still on the panel; Turnip names every buffer in every submission, so a frame also waited for the one after it.
+  0179 makes a submission wait for the flip (spesoffpanel=0 = off). OBSERVED all56 (CI 53036040843, log 205930): 0
+  "held back" (46 before), 3 waits. NOT judged: the GPU stopped at the unlock in that run.
+- GPU "backend stopped: fault", FSR 0x80000408 (permission): all54 203552 and all56 205930, both while PosterBoard made
+  its ~50 wallpaper surfaces; other wallpaper runs (all51) had none. The 0176 prefetch setting is NOT the cause (all56
+  ran without it; 0178 keeps it off anyway). GUESS: a write into a host import mapped read-only. 0181 logs address, buffer
+  and direction, clears the fault and goes on, as Linux does; before, our driver gave the GPU up.
+- 0177: SPES SHOT pictures in the log (tools/spes-shots.py LOG OUT.png), SPES MEM: 7-8 GB/s, 165 ns a dependent read, so
+  memory is not stuck at a low clock. UI cost (perf counters, 785 MHz): ~12 screens of 3D pixels + ~3 of clears a frame,
+  ~64 ms: the number of pixels is the limit.
+- So 0180 + SPES_SCALE=2 (tools/spes-auto-image.sh; mkadt.py + boot-arg spesscale=2): iOS draws 750x1624 at 2x (same
+  375x812 points), the MDP's scaler enlarges 720x1600 to 1080x2400. NOT TESTED when written.
+- RUNNING when written: CI for f05f97b (0171-0181) -> xnu/out-0181, then all57 (auto) and all57play, both SPES_SCALE=2;
+  numbers in research/ci-0181.out, log in research/loop/. Root on the phone: b23 (rollback research/spes-b23).
+- Earlier the same night: b19/b20 = NegroniGL sysmem (stable, 40-46 submissions/s) against tile mode (translation fault, log
+  201602): sysmem kept. CI 53031481639/53031484894 (0176), 53033570032/53033574116 (0177).
+- Tools: spes-root-peek.sh OUTDIR PATH... (files off the phone's root), ci-kernel.sh races two runner types.
+- Wrong strip ~18 panel pixels wide at the right edge in the log's pictures (1125 wide drawing): not looked into.
+
 # Geometry Dash runs on the GPU; two causes of its later crash found, 2026-12-31 (night)
 
 - OBSERVED, all52 (0171-0173, CI 53026178354, image sha a9c7eb38...) with b17 (log 195516): Geometry Dash loads NegroniGL,
