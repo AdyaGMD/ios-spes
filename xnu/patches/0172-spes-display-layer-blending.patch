@@ -1,0 +1,215 @@
+spes: draw several display layers by their alpha, so games on a detached CAMetalLayer show
+
+QuartzCore hands an opaque CAMetalLayer's drawable to the display as a layer below its own framebuffer,
+whose pixels over it are alpha 0. present() copied each layer whole, alpha ignored: the game was painted
+black (found by Scion, docs/metal.md, on their MiniIOMobileFramebuffer; the code here is our own). Rows are
+composed in cached memory, scaled where the two rectangles differ. sweetfb_blend=0 turns it off.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index ae98536..7c1e22c 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -177,6 +177,7 @@ public:
+ 	uint64_t      fBlackPhys;
+ 	void          scanFrom(uint64_t pa, uint32_t stride, SweetSurface *s);
+ 	bool          directPresent(const uint8_t *rec, SweetSurface **surfaces);
++	bool          composeLayers(const uint8_t *rec, SweetSurface **surfaces);
+ 	/*
+ 	 * Panel commands over DSI0 (Topaz 0104/0106/0143; DT qcom,mdss_dsi0_ctrl 0x5e94000,
+ 	 * panel k7_38_0c_0a: OLED, DCS brightness, max level 0x7ff, MSB first). Opt-in with
+@@ -966,6 +967,82 @@ AppleCLCD::presenter()
+ 	}
+ }
+ 
++/* [compose] One panel row of a frame made of several layers (tested on the host by
++ * tests/test_fb_compose.py, which compiles the code between the two markers). */
++struct sweet_fb_layer {
++	const uint8_t *base;            /* first pixel of the surface, 4 bytes a pixel (BGRA) */
++	uint32_t bpr, width, height;    /* of the surface */
++	int32_t sx, sy, sw, sh;         /* the part shown */
++	int32_t dx, dy, dw, dh;         /* where, in logical display coordinates */
++};
++
++/* Premultiplied src over dst, opaque result. */
++static inline uint32_t
++sweet_fb_over(uint32_t src, uint32_t dst)
++{
++	uint32_t inv = 255 - (src >> 24);
++	uint32_t rb = (dst & 0x00ff00ffu) * inv + 0x00800080u;
++	uint32_t g = ((dst >> 8) & 0xffu) * inv + 0x80u;
++
++	rb = ((rb + ((rb >> 8) & 0x00ff00ffu)) >> 8) & 0x00ff00ffu;
++	g = (g + (g >> 8)) >> 8;
++	rb += src & 0x00ff00ffu;
++	g += (src >> 8) & 0xffu;
++	/* A source that is not premultiplied saturates instead of spilling into its neighbour. */
++	rb = (rb | (0x01000100u - ((rb >> 8) & 0x00010001u))) & 0x00ff00ffu;
++	g = g > 255 ? 255 : g;
++	return 0xff000000u | (g << 8) | rb;
++}
++
++/*
++ * row: panel pixels offX .. offX + width - 1 of logical line ly. Layers go bottom to top: the
++ * lowest is taken as it is, one above it is drawn over it by its alpha (QuartzCore leaves alpha 0
++ * in its own framebuffer where a detached CAMetalLayer, a game, shows through from below).
++ */
++static void
++sweet_fb_compose_row(uint32_t *row, int32_t width, int32_t offX, int32_t ly,
++    const struct sweet_fb_layer *layers, uint32_t count)
++{
++	for (int32_t x = 0; x < width; x++) {
++		row[x] = 0xff000000u;
++	}
++	for (uint32_t i = 0; i < count; i++) {
++		const struct sweet_fb_layer *l = &layers[i];
++		if (l->dw <= 0 || l->dh <= 0 || l->sw <= 0 || l->sh <= 0 || l->sx < 0 || l->sy < 0) {
++			continue;
++		}
++		int64_t down = (int64_t)ly - l->dy;
++		if (down < 0 || down >= l->dh) {
++			continue;
++		}
++		int64_t v = l->sy + down * l->sh / l->dh;
++		if (v >= l->height) {
++			continue;
++		}
++		const uint32_t *src = (const uint32_t *)(const void *)(l->base + (uint64_t)v * l->bpr);
++		int64_t from = (int64_t)l->dx - offX, to = from + l->dw;
++		int64_t start = from < 0 ? 0 : from;
++		if (to > width) {
++			to = width;
++		}
++		uint64_t step = ((uint64_t)(uint32_t)l->sw << 16) / (uint32_t)l->dw;
++		uint64_t at = (uint64_t)(start - from) * step;
++		for (int64_t x = start; x < to; x++, at += step) {
++			uint64_t u = (uint64_t)l->sx + (at >> 16);
++			if (u >= l->width) {
++				break;
++			}
++			uint32_t pixel = src[u], alpha = pixel >> 24;
++			if (i == 0 || alpha == 255) {
++				row[x] = pixel;
++			} else if (pixel != 0) {
++				row[x] = sweet_fb_over(pixel, row[x]);
++			}
++		}
++	}
++}
++/* [/compose] */
++
+ bool
+ AppleCLCD::present(const uint8_t *rec, SweetSurface **surfaces)
+ {
+@@ -1017,7 +1094,8 @@ AppleCLCD::present(const uint8_t *rec, SweetSurface **surfaces)
+ 		return true;
+ 	}
+ 
+-	bool shown = false;     /* panel memory now holds something of this frame */
++	const bool composed = composeLayers(rec, surfaces);
++	bool shown = composed;  /* panel memory now holds something of this frame */
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+@@ -1043,6 +1121,9 @@ AppleCLCD::present(const uint8_t *rec, SweetSurface **surfaces)
+ 		if (s == NULL || s == fSurface) {
+ 			continue;
+ 		}
++		if (composed) {
++			continue;
++		}
+ 		uintptr_t src = s->kernelAddress();
+ 		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
+ 		if (w <= 0 || h <= 0) {
+@@ -1110,6 +1191,92 @@ AppleCLCD::present(const uint8_t *rec, SweetSurface **surfaces)
+ 	return true;
+ }
+ 
++/*
++ * With fLock held, the GPU done with every layer. Several layers, or one that is scaled: made a
++ * row at a time in cached memory, so the panel never scans out a layer without those above it.
++ * False (nothing written) for what the plain copy below serves: one unscaled layer, the panel's own
++ * surface, a surface that is not 4 bytes a pixel. sweetfb_blend=0 turns it off.
++ */
++bool
++AppleCLCD::composeLayers(const uint8_t *rec, SweetSurface **surfaces)
++{
++	static uint32_t row[2048];      /* fLock */
++	static int blend = -1;
++	struct sweet_fb_layer layers[SWEET_FB_LAYERS];
++	uint32_t mask = get32(rec, 0x104), n = 0;
++	bool scaled = false;
++
++	if (blend < 0) {
++		blend = 1;
++		PE_parse_boot_argn("sweetfb_blend", &blend, sizeof(blend));
++	}
++	if (blend == 0 || fWidth > 2048) {
++		return false;
++	}
++	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
++		const uint8_t *a = rec + 0x64 + 16 * i, *b = rec + 0xc4 + 16 * i;
++		SweetSurface *s = surfaces[i];
++
++		if (!(mask & (1u << i)) || get32(rec, 0x54 + 4 * i) == 0 || s == NULL) {
++			continue;
++		}
++		uintptr_t va = s->kernelAddress();
++		if (s == fSurface || va == 0 || s->memory == NULL || s->width == 0 || s->height == 0 ||
++		    (s->bytesPerElement != 0 && s->bytesPerElement != 4) ||
++		    s->elementWidth != 1 || s->elementHeight != 1 ||
++		    (uint64_t)s->offset + (uint64_t)(s->height - 1) * s->bytesPerRow + (uint64_t)s->width * 4 >
++		    s->memory->getLength()) {
++			if (n != 0 || (mask & (mask - 1)) != 0) {
++				static uint32_t logged;
++				if (logged < 8) {
++					logged++;
++					IOLog("SWEET FB: layer %u surface %u not composed: %ux%u fmt 0x%x bpe %u\n",
++					    i, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement);
++				}
++			}
++			return false;
++		}
++		struct sweet_fb_layer *l = &layers[n++];
++		l->base = (const uint8_t *)va + s->offset;
++		l->bpr = s->bytesPerRow;
++		l->width = s->width;
++		l->height = s->height;
++		l->sx = (int32_t)get32(a, 0);
++		l->sy = (int32_t)get32(a, 4);
++		l->sw = (int32_t)get32(a, 8);
++		l->sh = (int32_t)get32(a, 12);
++		l->dx = (int32_t)get32(b, 0);
++		l->dy = (int32_t)get32(b, 4);
++		l->dw = (int32_t)get32(b, 8);
++		l->dh = (int32_t)get32(b, 12);
++		if (l->sw <= 0 || l->sh <= 0) {
++			l->sw = (int32_t)s->width;
++			l->sh = (int32_t)s->height;
++		}
++		if (l->dw <= 0 || l->dh <= 0) {
++			l->dw = l->sw;
++			l->dh = l->sh;
++		}
++		scaled |= l->dw != l->sw || l->dh != l->sh;
++	}
++	if (n == 0 || (n == 1 && !scaled)) {
++		return false;
++	}
++	uint64_t t0 = mach_absolute_time(), ns = 0;
++	for (uint32_t y = 0; y < fHeight; y++) {
++		sweet_fb_compose_row(row, (int32_t)fWidth, fOffX, (int32_t)y + fOffY, layers, n);
++		memcpy((void *)(fPixels + (uint64_t)y * fRowBytes), row, (size_t)fWidth * 4);
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	static uint32_t frames;
++	if (++frames <= 4 || (frames % 300) == 0) {
++		IOLog("SWEET FB: frame %u composed of %u layers in %llu us; lowest %ux%u shown at %d,%d %dx%d\n",
++		    frames, n, ns / 1000, layers[0].width, layers[0].height, layers[0].dx, layers[0].dy,
++		    layers[0].dw, layers[0].dh);
++	}
++	return true;
++}
++
+ /* With fLock held. VIG0 fetches from pa at the next vsync; s (retained here) stays alive two flips. */
+ void
+ AppleCLCD::scanFrom(uint64_t pa, uint32_t stride, SweetSurface *s)
