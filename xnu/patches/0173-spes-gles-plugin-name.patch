@@ -1,0 +1,25 @@
+spes: name NegroniGL.bundle as the OpenGL ES plug-in, so applications can get an EAGLContext
+
+libGFXShared reads IOGLESBundleName from IOAcceleratorES (iOSPlus10 patch 0205). spesgles=0 leaves it out.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 7c1e22c..605d7ff 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -443,6 +443,16 @@ AppleCLCD::start(IOService *provider)
+ 			accel->setProperty("MetalPluginName", "NegroniMetal");
+ 			accel->setProperty("MetalPluginClassName", "NegroniMTLDevice");
+ 		}
++		/*
++		 * OpenGL ES for applications: libGFXShared loads /System/Library/Extensions/NegroniGL.bundle
++		 * (iOSPlus10's 0205; Mesa freedreno). Without the bundle, or for a program its list does not
++		 * name, EAGLContexts stay nil as before. spesgles=0 leaves the name out.
++		 */
++		uint32_t gles = 1;
++		(void)PE_parse_boot_argn("spesgles", &gles, sizeof(gles));
++		if (gles != 0) {
++			accel->setProperty("IOGLESBundleName", "NegroniGL");
++		}
+ 		if (accel->attach(this)) {
+ 			accel->registerService();
+ 			IOLog("SPES FB: IOAcceleratorES published (%s)\n",
