@@ -1,0 +1,575 @@
+spes: contiguous memory and large pages for the GPU, and at most 3 submissions of a program waiting for it
+
+diff --git a/bsd/dev/spes_gpu_backend.h b/bsd/dev/spes_gpu_backend.h
+index 7301068..43a313e 100644
+--- a/bsd/dev/spes_gpu_backend.h
++++ b/bsd/dev/spes_gpu_backend.h
+@@ -13,8 +13,9 @@
+ #define SPES_GPU_GRANULES (SPES_GPU_SIZE / SPES_GPU_GRANULE)
+ #define SPES_GPU_TABLES (SPES_GPU_SIZE >> 21)
+ #define SPES_GPU_BUFFERS 2048u
++#define SPES_GPU_LARGE 0x200000ull
+ static struct {
+- bool ready, faulted, cacheable;
++ bool ready, faulted, cacheable, large;
+  vm_offset_t gpu, smmu, dma;
+  uint32_t context, tail, fence;
+  uint64_t *l2, *tables[SPES_GPU_TABLES];
+@@ -74,6 +75,15 @@ uint64_t redwood_gpu_address(uint64_t size) {
+  for(unsigned i=0;i<SPES_GPU_BUFFERS;++i) if(!sg.buffers[i].base){slot=i;break;}
+  if(slot==SPES_GPU_BUFFERS)return 0;
+  unsigned needed=(unsigned)(span/SPES_GPU_GRANULE), run=0;
++ if(sg.large && size>=SPES_GPU_LARGE)  /* 0186: at a 2 MiB boundary if there is room there */
++  for(unsigned first=0;first+needed<=SPES_GPU_GRANULES;first+=SPES_GPU_LARGE/SPES_GPU_GRANULE){
++   unsigned n=0;while(n<needed && !sg.used[first+n])++n;
++   if(n<needed)continue;
++   for(n=0;n<needed;++n)sg.used[first+n]=1;
++   sg.buffers[slot].base=SPES_GPU_BASE+first*SPES_GPU_GRANULE;
++   sg.buffers[slot].size=size;sg.buffers[slot].span=span;sg.buffers[slot].unmapped=true;
++   return sg.buffers[slot].base;
++  }
+  for(unsigned i=0;i<SPES_GPU_GRANULES;++i){
+   run=sg.used[i]?0:run+1;
+   if(run!=needed)continue;
+@@ -100,10 +110,17 @@ static uint64_t *spes_gpu_leaf(uint64_t address, bool create) {
+   sg.l2[index]=physical|3;
+   to_memory((vm_offset_t)&sg.l2[index],8);
+  }
++ /* 0186: a 2 MiB block stands here, or stood here and is gone: then the table goes back */
++ if((sg.l2[index]&3)==1)return NULL;
++ if(sg.tables[index] && !sg.l2[index]){
++  if(!create)return NULL;
++  sg.l2[index]=ptoa_64(pmap_find_phys(kernel_pmap,(addr64_t)(vm_offset_t)sg.tables[index]))|3;
++  to_memory((vm_offset_t)&sg.l2[index],8);
++ }
+  return sg.tables[index]?&sg.tables[index][(address>>12)&511]:NULL;
+ }
+ /* 0176: how much of what is mapped is physically contiguous (would larger SMMU pages help?). */
+-static struct { uint64_t address,physical,pages,follow,runs16; uint32_t run; } sg_contig;
++static struct { uint64_t address,physical,pages,follow,runs16,blocks; uint32_t run; } sg_contig;
+ bool redwood_gpu_map(uint64_t address,uint64_t physical,bool ro) {
+  int owner=spes_gpu_owner(address,4096);
+  if(!redwood_gpu_ready() || owner<0 || (address&4095) || !physical ||
+@@ -120,6 +137,46 @@ bool redwood_gpu_map(uint64_t address,uint64_t physical,bool ro) {
+  to_memory((vm_offset_t)leaf,8);
+  return true;
+ }
++/*
++ * 0186: a run of contiguous memory. Whole 2 MiB pieces become one entry, 64 KiB pieces sixteen that say they belong
++ * together (the contiguous hint, bit 52), each one translation for the MMU to keep instead of 512 or 16.
++ */
++bool redwood_gpu_map_run(uint64_t address,uint64_t physical,uint64_t size,bool ro) {
++ int owner=spes_gpu_owner(address,size);
++ if(!redwood_gpu_ready() || owner<0 || !size || ((address|physical|size)&4095) || !physical ||
++     physical>=(1ull<<36) || size>(1ull<<36)-physical)return false;
++ const uint64_t end=address+size,start=address,shift=physical-address;
++ const uint64_t attr=0xe40ull|(sg.cacheable?4ull:0ull)|(ro?0x80ull:0);
++ while(address<end){
++  unsigned index=(unsigned)((address-SPES_GPU_BASE)>>21);
++  uint64_t next=(address|(SPES_GPU_LARGE-1))+1;
++  if(sg.large && !((address|(address+shift))&(SPES_GPU_LARGE-1)) && next<=end){
++   if(sg.l2[index]){                          /* an emptied table: out of the walk caches first */
++    if((sg.l2[index]&3)!=3)return false;
++    sg.l2[index]=0;to_memory((vm_offset_t)&sg.l2[index],8);
++    if(!spes_gpu_backend_sync())return false;
++   }
++   sg.l2[index]=(address+shift)|attr|1u;to_memory((vm_offset_t)&sg.l2[index],8);
++   ++sg_contig.blocks;address=next;continue;
++  }
++  if(next>end)next=end;
++  uint64_t *first=spes_gpu_leaf(address,true),*leaf=first;
++  if(!first)return false;
++  for(;address<next;address+=4096,++leaf){
++   uint64_t run=address&~0xffffull;
++   if(*leaf)return false;
++   *leaf=(address+shift)|attr|3u;
++   if(sg.large && run>=start && run+0x10000<=end && !((run+shift)&0xffff)){
++    *leaf|=1ull<<52;
++    if(address==run)++sg_contig.runs16;
++   }
++   ++sg_contig.pages;
++  }
++  to_memory((vm_offset_t)first,(vm_size_t)((uintptr_t)leaf-(uintptr_t)first));
++ }
++ sg.buffers[owner].unmapped=false;
++ return true;
++}
+ bool redwood_gpu_mapped(void) {
+  return redwood_gpu_ready() && spes_gpu_backend_sync();
+ }
+@@ -169,9 +226,18 @@ bool redwood_gpu_unmap(uint64_t address,uint64_t size) {
+  if(!redwood_gpu_ready() || owner<0 || address!=sg.buffers[owner].base ||
+      size!=sg.buffers[owner].size)return false;
+  /* (RedwoodGPU unmaps a buffer only once its own fence is done) */
+- for(uint64_t offset=0;offset<size;offset+=4096){
+-  uint64_t *leaf=spes_gpu_leaf(address+offset,false);
+-  if(leaf){*leaf=0;to_memory((vm_offset_t)leaf,8);}
++ for(uint64_t offset=0;offset<size;){
++  unsigned index=(unsigned)((address+offset-SPES_GPU_BASE)>>21);
++  uint64_t next=((address+offset)|(SPES_GPU_LARGE-1))+1-address;
++  if(next>size)next=size;
++  if((sg.l2[index]&3)==1){
++   sg.l2[index]=0;to_memory((vm_offset_t)&sg.l2[index],8);
++  }else{
++   uint64_t *leaf=spes_gpu_leaf(address+offset,false);
++   vm_size_t bytes=(vm_size_t)((next-offset)/4096*8);
++   if(leaf){memset(leaf,0,bytes);to_memory((vm_offset_t)leaf,bytes);}
++  }
++  offset=next;
+  }
+  if(!spes_gpu_backend_sync())return false;
+  sg.buffers[owner].unmapped=true;
+@@ -336,8 +402,8 @@ static void spes_gpu_perf_report(void){
+   n+=(size_t)scnprintf(line+n,sizeof(line)-n," %s %llu.%llu",spes_perf[i].name,d/1000000,d/100000%10);
+   if(i%8==7 || i+1==SPES_PERF){printf("\nSPES GPU: perf (millions):%s\n",line);n=0;line[0]=0;}
+  }
+- printf("SPES GPU: mapped %llu pages, %llu follow the one before, %llu full 64 KiB runs\n",
+-     sg_contig.pages,sg_contig.follow,sg_contig.runs16);
++ printf("SPES GPU: mapped %llu small pages, %llu runs of 64 KiB, %llu blocks of 2 MiB\n",
++     sg_contig.pages,sg_contig.runs16,sg_contig.blocks);
+ }
+ static void spes_gpu_census_report(void){
+  spes_gpu_perf_report();
+@@ -522,6 +588,8 @@ static bool spes_gpu_backend_start(vm_offset_t gpu,vm_offset_t smmu,uint32_t con
+  uint32_t cached = 0;
+  (void)PE_parse_boot_argn("spesgpu_cache", &cached, sizeof(cached));
+  sg.cacheable=cached!=0;
++ uint32_t pool=7;(void)PE_parse_boot_argn("spespool",&pool,sizeof(pool)); /* SpesPool.h */
++ sg.large=(pool&4)!=0;
+  (void)PE_parse_boot_argn("gpu_va", &gpu_va, sizeof(gpu_va));
+  sg.ready=true;
+  RedwoodGPUStart();
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index fc5eac4..779df4e 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -48,6 +48,7 @@
+ #include <sys/systm.h>
+ 
+ #include "SweetSurface.h"
++#include "SpesPool.h"
+ 
+ #define redwood_tl IOLog
+ 
+@@ -60,7 +61,7 @@ void redwood_gpu_address_free(uint64_t address, uint64_t size);
+ void redwood_gpu_space(uint64_t * used, uint32_t * live, uint64_t * largest, unsigned * holes, unsigned * most,
+     uint64_t * lost, uint32_t * refused);
+ extern uint32_t gpu_va;                 /* boot-arg gpu_va: 0 as before, 1 describe the addresses, 2 also guard them */
+-bool redwood_gpu_map(uint64_t address, uint64_t phys, bool read_only);
++bool redwood_gpu_map_run(uint64_t address, uint64_t phys, uint64_t size, bool read_only);
+ bool redwood_gpu_mapped(void);
+ bool redwood_gpu_unmap(uint64_t address, uint64_t size);
+ void redwood_gpu_to_memory(void * start, uint64_t size);
+@@ -236,6 +237,8 @@ static struct {
+ 	uint32_t submissions, commands, buffers, surfaces, waits, over;
+ 	uint32_t made, given_again;             /* buffers of their own made for programs, and of those kept ones given again */
+ 	uint64_t making;                        /* ... and the time it took to make the others */
++	uint32_t held;                          /* submissions held until an earlier one of the program's was done (0186), */
++	uint64_t holding;                       /* ... and for how long */
+ 	uint32_t firstPush, seedPush, timePush; /* surfaces looked at: new, locked for writing since, 50 ms on */
+ 	uint64_t hostFlushed;                   /* of `flushed`, programs' own pages */
+ } gGPUStat;
+@@ -543,6 +546,13 @@ struct gpu_kept {
+ #define GPU_KEPT_BYTES          (160ull << 20)
+ #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
+ #define GPU_KEEP_FROM           (256u << 10)    /* bytes: smaller ones are not worth it */
++/*
++ * 0186, boot-arg gpu_ahead: how many submissions of a program may be waiting for the GPU before its next one is held. A
++ * game that draws faster than the GPU had some 70 queued: 1.5 s between a touch and its picture, and the frames of the
++ * window server at the end of the same queue (all60: 42 given up on after 500 ms). 0: no limit.
++ */
++#define GPU_AHEAD_MAX           16
++static TUNABLE(uint32_t, gGPUAhead, "gpu_ahead", 3);
+ static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
+ 
+ class RedwoodGPUUserClient : public IOUserClient
+@@ -556,6 +566,8 @@ class RedwoodGPUUserClient : public IOUserClient
+ 	uint32_t                fBufferCount;
+ 	uint64_t                fBufferBytes;
+ 	uint32_t                fSubmits;
++	uint32_t                fRecent[GPU_AHEAD_MAX]; /* 0186: the client's last submissions */
++	uint32_t                fRecentAt;
+ 	uint32_t                fStrangers;             /* requests that named a buffer the client does not have */
+ 	struct gpu_left         fLeft[GPU_LEFT];
+ 	uint32_t                fLeftCount;
+@@ -772,11 +784,13 @@ RedwoodGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
+ 		IOLog("RedwoodGPU: no %s left for a buffer of %llu bytes\n", b ? "addresses" : "handles", size);
+ 		return NULL;
+ 	}
+-	for (uint64_t offset = 0; offset < size && mapped; offset += 4096) {
++	for (uint64_t offset = 0; offset < size && mapped;) {
+ 		IOByteCount length = 0;
+ 		addr64_t phys = memory->getPhysicalSegment(from + offset, &length, kIOMemoryMapperNone);
++		uint64_t run = MIN((uint64_t) length, size - offset) & ~4095ull;
+ 
+-		mapped = phys != 0 && !(phys & 4095) && length >= 4096 && redwood_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY);
++		mapped = phys != 0 && !(phys & 4095) && run != 0 && redwood_gpu_map_run(b->address + offset, phys, run, flags & MSM_BO_GPU_READONLY);
++		offset += run;
+ 	}
+ 	mapped = redwood_gpu_mapped() && mapped;
+ 	if (!mapped) {
+@@ -802,6 +816,16 @@ RedwoodGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint
+ 	return b;
+ }
+ 
++/* The kernel's address of memory gemNew() made, or NULL. */
++static uint8_t *
++ownBytes(IOMemoryDescriptor * memory)
++{
++	IOBufferMemoryDescriptor * buffer = OSDynamicCast(IOBufferMemoryDescriptor, memory);
++	SpesPoolMemory * pool = OSDynamicCast(SpesPoolMemory, memory);
++
++	return buffer != NULL ? (uint8_t *) buffer->getBytesNoCopy() : pool != NULL ? pool->bytes() : NULL;
++}
++
+ /* With the lock held. */
+ void
+ RedwoodGPUUserClient::dropKept(struct gpu_kept * k)
+@@ -825,7 +849,7 @@ RedwoodGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64
+ 	struct gpu_kept * place = NULL;
+ 
+ 	if (gGPUKeep == 0 || size < GPU_KEEP_FROM || size > GPU_KEPT_BYTES / 4 || memory == NULL ||
+-	    (kernel == NULL && OSDynamicCast(IOBufferMemoryDescriptor, memory) == NULL)) {
++	    (kernel == NULL && (kernel = ownBytes(memory)) == NULL)) {
+ 		return false;
+ 	}
+ 	for (;;) {
+@@ -847,7 +871,7 @@ RedwoodGPUUserClient::keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64
+ 		if (!redwood_gpu_ready() || oldest->memory != NULL) return false;
+ 	}
+ 	place->memory = memory;
+-	place->kernel = kernel != NULL ? kernel : (uint8_t *) OSDynamicCast(IOBufferMemoryDescriptor, memory)->getBytesNoCopy();
++	place->kernel = kernel;
+ 	place->address = address;
+ 	place->size = size;
+ 	place->flags = flags;
+@@ -861,7 +885,7 @@ RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
+ {
+ 	uint64_t size = round_page_64(request->size), began = mach_absolute_time();
+ 	struct gpu_buffer * b;
+-	IOBufferMemoryDescriptor * memory;
++	IOMemoryDescriptor * memory;
+ 
+ 	if (size == 0 || size > GPU_BUFFER_MAX) {
+ 		return kIOReturnBadArgument;
+@@ -910,22 +934,25 @@ RedwoodGPUUserClient::gemNew(struct msm_gem_new * request)
+ 	}
+ 	IOLockUnlock(gGPULock);
+ 	/* (the memory comes zeroed, and making it write-combined pushes the zeroes out of the cache) */
+-	memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared |
+-	    (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
++	memory = gGPUCached ? NULL : SpesPoolMemory::with(size, false);
++	if (memory == NULL) {
++		memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared |
++		    (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
++	}
+ 	if (memory == NULL) {
+ 		IOLog("RedwoodGPU: no memory for a buffer of %llu bytes (%u buffers, %llu MB with this client)\n", size, fBufferCount,
+ 		    fBufferBytes >> 20);
+ 		return kIOReturnNoMemory;
+ 	}
+ 	if (gGPUCached) {
+-		redwood_gpu_to_memory(memory->getBytesNoCopy(), size);
++		redwood_gpu_to_memory(ownBytes(memory), size);
+ 	}
+ 
+ 	IOLockLock(gGPULock);
+ 	b = newBuffer(memory, 0, size, request->flags, &request->handle);
+ 	if (b != NULL) {
+ 		b->memory = memory;
+-		b->kernel = (uint8_t *) memory->getBytesNoCopy();
++		b->kernel = ownBytes(memory);
+ 		gGPUStat.made++;
+ 		gGPUStat.making += mach_absolute_time() - began;
+ 	}
+@@ -1150,6 +1177,17 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 		uint32_t shown = 0;
+ 
+ 		IOLockLock(gGPULock);
++		if (gGPUAhead != 0 && gGPUAhead <= GPU_AHEAD_MAX) {
++			uint32_t before = fRecent[(fRecentAt + GPU_AHEAD_MAX - gGPUAhead) % GPU_AHEAD_MAX];
++
++			if (before != 0 && !redwood_gpu_done(before)) {
++				uint64_t from = mach_absolute_time();
++
++				(void) gpuWait(before, 500);
++				gGPUStat.held++;
++				gGPUStat.holding += mach_absolute_time() - from;
++			}
++		}
+ 		for (uint32_t i = 0; i < request->nr_bos && shown < 4; i++) {
+ 			struct gpu_buffer * b = buffer(bos[i].handle);
+ 
+@@ -1316,6 +1354,10 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 			}
+ 		}
+ 	}
++	if (request->fence != 0) {
++		fRecent[fRecentAt] = request->fence;
++		fRecentAt = (fRecentAt + 1) % GPU_AHEAD_MAX;
++	}
+ 	reap();
+ 	if (fSubmits++ < 4) {
+ 		IOLog("RedwoodGPU: submission %u: %u command buffers, the first at %#llx, %u words\n", request->fence, count,
+@@ -1341,6 +1383,13 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 		absolutetime_to_nanoseconds(gGPUStat.making, &making);
+ 		IOLog("RedwoodGPU: buffers: %u made in %llu us each, %u kept ones given again (%llu MB kept)\n", gGPUStat.made,
+ 		    gGPUStat.made ? making / NSEC_PER_USEC / gGPUStat.made : 0, gGPUStat.given_again, fKeptBytes >> 20);
++		uint64_t holding, pool[2];
++		uint32_t refused[2];
++
++		absolutetime_to_nanoseconds(gGPUStat.holding, &holding);
++		spes_pool_report(pool, refused);
++		IOLog("RedwoodGPU: %u submissions held %llu us each; pool: %llu KB of buffers (%u refused), %llu KB of surfaces (%u refused)\n",
++		    gGPUStat.held, gGPUStat.held ? holding / NSEC_PER_USEC / gGPUStat.held : 0, pool[0], refused[0], pool[1], refused[1]);
+ 		IOLog("RedwoodGPU: out of the cache: surfaces %u new, %u locked, %u by time; %llu KB of host pages of %llu KB\n",
+ 		    gGPUStat.firstPush, gGPUStat.seedPush, gGPUStat.timePush, gGPUStat.hostFlushed >> 10, gGPUStat.flushed >> 10);
+ 		IOLog("RedwoodGPU: %u submissions in %llu ms: %u command buffers and %u buffers named, %llu KB out of the cache "
+diff --git a/iokit/Kernel/arm/SpesPool.cpp b/iokit/Kernel/arm/SpesPool.cpp
+new file mode 100644
+index 0000000..f2c1847
+--- /dev/null
++++ b/iokit/Kernel/arm/SpesPool.cpp
+@@ -0,0 +1,158 @@
++#ifdef SWEET
++#include <IOKit/IOLib.h>
++#include <IOKit/IOLocks.h>
++#include <kern/startup.h>
++#include <mach/vm_param.h>
++#include "SpesPool.h"
++
++extern "C" vm_offset_t io_map(vm_map_offset_t phys, vm_size_t size, unsigned int flags, vm_prot_t prot, bool unmappable);
++/* osfmk/arm/memory_types.h, not exported to IOKit: VM_WIMG_COPYBACK and VM_WIMG_WCOMB */
++#define POOL_COPYBACK           0x2u
++#define POOL_WCOMB              0x6u
++
++TUNABLE_WRITEABLE(uint32_t, gSpesPool, "spespool", 7);
++
++/* [pool] tested on the host by tests/test_spes_pool.py */
++#define POOL_UNIT               0x10000ull
++#define POOL_LARGE              32u             /* units in 2 MiB */
++#define POOL_UNITS_MAX          10240u
++struct spes_pool {
++	uint64_t base;
++	uint32_t units;
++	uint32_t used, refused;
++	uint8_t  taken[POOL_UNITS_MAX];
++};
++static struct spes_pool gPools[2] = {
++	{ .base = 0xB8000000ull, .units = 10240u },     /* write-combined: 640 MiB, to 0xE0000000 */
++	{ .base = 0xA0000000ull, .units = 6144u },      /* cached: 384 MiB */
++};
++
++/* The first unit of `count` free ones, or -1. Large ones from the top at a 2 MiB boundary, small ones from the bottom. */
++static int
++pool_take(struct spes_pool *p, uint32_t count)
++{
++	int first = -1;
++
++	if (count == 0 || count > p->units) {
++		p->refused++;
++		return -1;
++	}
++	if (count >= POOL_LARGE) {
++		for (int at = (int)((p->units - count) / POOL_LARGE * POOL_LARGE); at >= 0 && first < 0; at -= (int)POOL_LARGE) {
++			uint32_t n = 0;
++			while (n < count && !p->taken[(uint32_t)at + n]) {
++				n++;
++			}
++			first = n == count ? at : -1;
++		}
++	} else {
++		for (uint32_t at = 0, run = 0; at < p->units && first < 0; at++) {
++			run = p->taken[at] ? 0 : run + 1;
++			first = run == count ? (int)(at + 1 - count) : -1;
++		}
++	}
++	if (first < 0) {
++		p->refused++;
++		return -1;
++	}
++	for (uint32_t n = 0; n < count; n++) {
++		p->taken[(uint32_t)first + n] = 1;
++	}
++	p->used += count;
++	return first;
++}
++
++static void
++pool_give(struct spes_pool *p, uint32_t first, uint32_t count)
++{
++	for (uint32_t n = 0; n < count; n++) {
++		p->taken[first + n] = 0;
++	}
++	p->used -= count;
++}
++/* [/pool] */
++
++static IOLock *gPoolLock;
++static vm_offset_t gPoolMap[2];
++
++__startup_func static void
++spes_pool_init(void)
++{
++	gPoolLock = IOLockAlloc();
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, spes_pool_init);
++
++#define super IOGeneralMemoryDescriptor
++OSDefineMetaClassAndStructors(SpesPoolMemory, IOGeneralMemoryDescriptor);
++
++SpesPoolMemory *
++SpesPoolMemory::with(uint64_t size, bool cached)
++{
++	const uint32_t which = cached ? 1 : 0;
++	struct spes_pool *p = &gPools[which];
++
++	size = round_page_64(size);
++	if (!(gSpesPool & (cached ? 2u : 1u)) || size < SPES_POOL_MIN || gPoolLock == NULL) {
++		return NULL;
++	}
++	const uint32_t units = (uint32_t)((size + POOL_UNIT - 1) / POOL_UNIT);
++	IOLockLock(gPoolLock);
++	if (gPoolMap[which] == 0) {
++		gPoolMap[which] = io_map(p->base, p->units * POOL_UNIT, cached ? POOL_COPYBACK : POOL_WCOMB, VM_PROT_DEFAULT, true);
++		IOLog("SPES POOL: %llu MB at %#llx, %s\n", (p->units * POOL_UNIT) >> 20, p->base, cached ? "cached" : "write-combined");
++	}
++	int first = gPoolMap[which] != 0 ? pool_take(p, units) : -1;
++	IOLockUnlock(gPoolLock);
++	if (first < 0) {
++		return NULL;
++	}
++
++	SpesPoolMemory *m = new SpesPoolMemory;
++	IOAddressRange range = { p->base + (uint64_t)first * POOL_UNIT, size };
++	const IOOptionBits map = cached ? kIOMapCopybackCache : kIOMapWriteCombineCache;
++	if (m == NULL) {
++		IOLockLock(gPoolLock);
++		pool_give(p, (uint32_t)first, units);
++		IOLockUnlock(gPoolLock);
++		return NULL;
++	}
++	m->fPool = which;
++	m->fFirst = (uint32_t)first;
++	m->fUnits = units;
++	if (!m->initWithOptions(&range, 1, 0, TASK_NULL, kIOMemoryTypePhysical64 | kIODirectionInOut |
++	    (((map & kIOMapCacheMask) >> kIOMapCacheShift) << kIOMemoryBufferCacheShift), NULL)) {
++		m->release();
++		return NULL;
++	}
++	bzero(m->bytes(), (size_t)size);
++	return m;
++}
++
++uint8_t *
++SpesPoolMemory::bytes(void) const
++{
++	return (uint8_t *)gPoolMap[fPool] + (uint64_t)fFirst * POOL_UNIT;
++}
++
++void
++SpesPoolMemory::free(void)
++{
++	const uint32_t pool = fPool, first = fFirst, units = fUnits;
++
++	super::free();
++	if (units != 0) {
++		IOLockLock(gPoolLock);
++		pool_give(&gPools[pool], first, units);
++		IOLockUnlock(gPoolLock);
++	}
++}
++
++void
++spes_pool_report(uint64_t used[2], uint32_t refused[2])
++{
++	for (int i = 0; i < 2; i++) {
++		used[i] = gPools[i].used * (POOL_UNIT >> 10);
++		refused[i] = gPools[i].refused;
++	}
++}
++#endif /* SWEET */
+diff --git a/iokit/Kernel/arm/SpesPool.h b/iokit/Kernel/arm/SpesPool.h
+new file mode 100644
+index 0000000..441ee87
+--- /dev/null
++++ b/iokit/Kernel/arm/SpesPool.h
+@@ -0,0 +1,32 @@
++/*
++ * 0186: big contiguous memory for the GPU. XNU's own memory is above 4 GiB and handed out in scattered 16 KiB pages, so
++ * the GPU's MMU had an entry to fetch for every 4 KiB. 0xA0000000-0xE0000000 is RAM nobody uses (the scanout pool ends
++ * at 0x9C000000, SpesModem's begins at 0xE0000000): surfaces (cached) and GPU buffers (write-combined) of 64 KiB and
++ * more come from there, each half mapped into the kernel once and with one kind of cache only.
++ * Boot-arg spespool, a sum: 1 GPU buffers, 2 surfaces, 4 large pages in the GPU's page tables. Default 7.
++ */
++#ifndef _SPES_POOL_H
++#define _SPES_POOL_H
++#ifdef SWEET
++#include <IOKit/IOMemoryDescriptor.h>
++
++#define SPES_POOL_MIN           (64u << 10)
++extern uint32_t gSpesPool;
++
++class SpesPoolMemory : public IOGeneralMemoryDescriptor
++{
++	OSDeclareDefaultStructors(SpesPoolMemory);
++
++	uint32_t fPool, fFirst, fUnits;
++
++public:
++	/* Zeroed and contiguous, or NULL: no room. Given back when the last mapping and reference are gone. */
++	static SpesPoolMemory * with(uint64_t size, bool cached);
++	virtual void free(void) APPLE_KEXT_OVERRIDE;
++	uint8_t * bytes(void) const;
++};
++
++/* What is in use, in KiB, and how often there was no room: for the log. */
++void spes_pool_report(uint64_t used[2], uint32_t refused[2]);
++#endif /* SWEET */
++#endif /* _SPES_POOL_H */
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 60fd44e..5eacb03 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -26,6 +26,7 @@
+  * ignored (logged once per selector).
+  */
+ #include "SweetSurface.h"
++#include "SpesPool.h"
+ #include <kern/startup.h>
+ #include <kern/task.h>
+ 
+@@ -224,6 +225,10 @@ SweetSurface::kernelAddress()
+ 	if (buffer != NULL) {
+ 		return (uintptr_t)buffer->getBytesNoCopy();
+ 	}
++	SpesPoolMemory *pool = OSDynamicCast(SpesPoolMemory, memory);
++	if (pool != NULL) {
++		return (uintptr_t)pool->bytes();
++	}
+ 	IOLockLock(sweet_surface_lock);
+ 	if (kernelMap == NULL && memory != NULL) {
+ 		kernelMap = memory->map(mapCache);
+@@ -968,6 +973,13 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 			IOLog("SWEET SURF: screen surface %ux%u size %u: %s\n", s->width, s->height, s->allocSize,
+ 			    slot >= 0 ? "scanout slot" : "no scanout slot free (copied by the processor)");
+ 		}
++		if (scan == NULL && (scan = SpesPoolMemory::with(s->allocSize, true)) != NULL) {        /* 0186 */
++			s->memory = scan;
++			s->mapCache = kIOMapCopybackCache;
++			if (!sweet_surface_publish(s)) {
++				ret = kIOReturnNoResources;
++			}
++		}
+ 		if (scan == NULL && (uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+ 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
+ 			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+index 5e2dedd..04925b4 100644
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -26,3 +26,4 @@ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitc
+ iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp             optional iokitcpp
+ 
+ iokit/Kernel/arm/RedwoodGPU.cpp optional iokitcpp
++iokit/Kernel/arm/SpesPool.cpp optional iokitcpp
