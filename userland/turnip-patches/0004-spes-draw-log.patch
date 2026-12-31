@@ -1,0 +1,183 @@
+spes: TU_SPES_DRAW_LOG=FILE, a measurement: samples, blending and shader of every draw of a large pass.
+
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -54,6 +54,18 @@
+ #define MAX_HISTORY_RESULTS 5
+ 
+ static void spes_cost_init(void);
++#define SPES_DRAWS 200
++enum { SPES_IDLE, SPES_RECORDING, SPES_PENDING };
++bool spes_draw_log;
++static struct {
++   FILE *file;
++   struct tu_bo *bo;
++   const struct tu_cmd_buffer *cmd;
++   int state;
++   unsigned n, wait;
++   char what[64];
++   struct { uint32_t vertices, fs; uint16_t alu, tex, instrs; uint8_t blend, mask, fb_read, prefetch; } draw[SPES_DRAWS];
++} spes_draws;
+ /* For how many submissions we store renderpass stats. */
+ #define MAX_HISTORY_LIFETIME 128
+ 
+@@ -571,9 +583,99 @@
+    }
+    if (log && *log)
+       spes_log = fopen(log, "a");
++   const char *draws = getenv("TU_SPES_DRAW_LOG");
++   if (draws && *draws)
++      spes_draw_log = (spes_draws.file = fopen(draws, "a")) != NULL;
++}
++
++/*
++ * A measurement: one pass of 20 draws or more over a million pixels at a time, drawn in memory, with the sample count
++ * written before and after each draw; printed 200 passes later, when the GPU is long done with it.
++ */
++void
++spes_draw_mark(struct tu_cmd_buffer *cmd, bool before, uint32_t vertices)
++{
++   if (!spes_draws.bo) {
++      if (tu_bo_init_new(cmd->device, NULL, &spes_draws.bo, 2 * 16 * SPES_DRAWS, TU_BO_ALLOC_NO_FLAGS, "spes draws") != VK_SUCCESS ||
++          tu_bo_map(cmd->device, spes_draws.bo, NULL) != VK_SUCCESS) {
++         spes_draw_log = false;
++         return;
++      }
++   }
++   if (before && cmd->state.rp.drawcall_count == 0 &&
++       (spes_draws.state == SPES_IDLE || (spes_draws.state == SPES_RECORDING && spes_draws.cmd == cmd))) {
++      if (spes_draws.state == SPES_IDLE && spes_draws.wait)
++         return;
++      spes_draws.state = SPES_RECORDING;
++      spes_draws.cmd = cmd;
++      spes_draws.n = 0;
++      spes_draws.wait = 200;
++   }
++   if (spes_draws.state != SPES_RECORDING || spes_draws.cmd != cmd || spes_draws.n >= SPES_DRAWS)
++      return;
++
++   const unsigned n = spes_draws.n;
++   struct tu_cs *cs = &cmd->draw_cs;
++   tu_cs_emit_regs(cs, A6XX_RB_SAMPLE_COUNT_CONTROL(.copy = true));
++   tu_cs_emit_regs(cs, A6XX_RB_SAMPLE_COUNT_ADDR(.qword = spes_draws.bo->iova + 32 * n + (before ? 0 : 16)));
++   tu_cs_emit_pkt7(cs, CP_EVENT_WRITE, 1);
++   tu_cs_emit(cs, ZPASS_DONE);
++   if (before)
++      return;
++
++   const struct tu_shader *shader = cmd->state.shaders[MESA_SHADER_FRAGMENT];
++   const struct ir3_shader_variant *fs = shader ? shader->variant : NULL;
++   const struct vk_color_blend_state *cb = &cmd->vk.dynamic_graphics_state.cb;
++   memset(&spes_draws.draw[n], 0, sizeof(spes_draws.draw[n]));
++   spes_draws.draw[n].vertices = vertices;
++   spes_draws.draw[n].blend = cb->attachments[0].blend_enable;
++   spes_draws.draw[n].mask = cb->attachments[0].write_mask;
++   if (fs) {
++      spes_draws.draw[n].fs = fs->bin ? XXH64(fs->bin, fs->info.sizedwords * 4, 0) : 0;
++      spes_draws.draw[n].instrs = fs->info.instrs_count;
++      spes_draws.draw[n].alu = fs->info.instrs_per_cat[2] + fs->info.instrs_per_cat[3] + fs->info.instrs_per_cat[4];
++      spes_draws.draw[n].tex = fs->info.instrs_per_cat[5];
++      spes_draws.draw[n].prefetch = fs->num_sampler_prefetch;
++      spes_draws.draw[n].fb_read = fs->fb_read;
++   }
++   spes_draws.n++;
+ }
+ 
++/* At the end of a pass; true if it is being measured. */
+ static bool
++spes_draws_end(const struct tu_cmd_buffer *cmd)
++{
++   if (spes_draws.wait)
++      spes_draws.wait--;
++   if (spes_draws.state == SPES_RECORDING && spes_draws.cmd == cmd) {
++      if (spes_draws.n < 20 || get_render_pass_pixel_count(cmd) < 1000000)
++         return false;
++      snprintf(spes_draws.what, sizeof(spes_draws.what), "%ux%u att %u", cmd->state.render_area.extent.width,
++               cmd->state.render_area.extent.height, cmd->state.pass->attachment_count);
++      spes_draws.state = SPES_PENDING;
++      spes_draws.cmd = NULL;
++      spes_draws.wait = 200;
++      return true;
++   }
++   if (spes_draws.wait == 0 && spes_draws.state == SPES_RECORDING)
++      spes_draws.state = SPES_IDLE; /* that command buffer never came back */
++   if (spes_draws.wait == 0 && spes_draws.state == SPES_PENDING) {
++      const uint64_t *at = (const uint64_t *) spes_draws.bo->map;
++      fprintf(spes_draws.file, "PASS %s draws %u\n", spes_draws.what, spes_draws.n);
++      for (unsigned i = 0; i < spes_draws.n; i++) {
++         fprintf(spes_draws.file, "%3u samples %8llu vertices %5u blend %u mask %x fs %08x instrs %u alu %u tex %u+%u fbread %u\n", i,
++                 (unsigned long long) (at[4 * i + 2] - at[4 * i]), spes_draws.draw[i].vertices, spes_draws.draw[i].blend,
++                 spes_draws.draw[i].mask, spes_draws.draw[i].fs, spes_draws.draw[i].instrs, spes_draws.draw[i].alu,
++                 spes_draws.draw[i].tex, spes_draws.draw[i].prefetch, spes_draws.draw[i].fb_read);
++      }
++      fflush(spes_draws.file);
++      spes_draws.state = SPES_IDLE;
++      spes_draws.wait = 100;
++   }
++   return false;
++}
++
++static bool
+ spes_use_bypass(const struct tu_cmd_buffer *cmd, bool known, uint32_t avg_samples)
+ {
+    const struct tu_render_pass *pass = cmd->state.pass;
+@@ -674,6 +776,8 @@
+    uint32_t avg_samples = 0;
+    if (spes) {
+       const bool known = get_history(at, renderpass_key, &avg_samples);
++      if (spes_draw_log && spes_draws_end(cmd_buffer))
++         return true;
+       return spes_use_bypass(cmd_buffer, known, avg_samples);
+    }
+    if (get_history(at, renderpass_key, &avg_samples)) {
+--- a/src/freedreno/vulkan/tu_autotune.h
++++ b/src/freedreno/vulkan/tu_autotune.h
+@@ -144,6 +144,10 @@
+ 
+ struct tu_autotune_results_buffer;
+ 
++/* spes: TU_SPES_DRAW_LOG=FILE, how many samples each draw of a large pass covers (tu_autotune.cc) */
++extern bool spes_draw_log;
++void spes_draw_mark(struct tu_cmd_buffer *cmd, bool before, uint32_t vertices);
++
+ template <chip CHIP>
+ void tu_autotune_begin_renderpass(struct tu_cmd_buffer *cmd,
+                                   struct tu_cs *cs,
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -6217,6 +6217,8 @@
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    struct tu_cs *cs = &cmd->draw_cs;
+ 
++   if (unlikely(spes_draw_log))
++      spes_draw_mark(cmd, true, 0);
+    tu6_emit_vs_params(cmd, 0, firstVertex, firstInstance);
+ 
+    tu6_draw_common<CHIP>(cmd, cs, false, vertexCount);
+@@ -6225,6 +6227,8 @@
+    tu_cs_emit(cs, tu_draw_initiator(cmd, DI_SRC_SEL_AUTO_INDEX));
+    tu_cs_emit(cs, instanceCount);
+    tu_cs_emit(cs, vertexCount);
++   if (unlikely(spes_draw_log))
++      spes_draw_mark(cmd, false, vertexCount * instanceCount);
+ }
+ TU_GENX(tu_CmdDraw);
+ 
+@@ -6286,6 +6290,8 @@
+    VK_FROM_HANDLE(tu_cmd_buffer, cmd, commandBuffer);
+    struct tu_cs *cs = &cmd->draw_cs;
+ 
++   if (unlikely(spes_draw_log))
++      spes_draw_mark(cmd, true, 0);
+    tu6_emit_vs_params(cmd, 0, vertexOffset, firstInstance);
+ 
+    tu6_draw_common<CHIP>(cmd, cs, true, indexCount);
+@@ -6297,6 +6303,8 @@
+    tu_cs_emit(cs, firstIndex);
+    tu_cs_emit_qw(cs, cmd->state.index_va);
+    tu_cs_emit(cs, cmd->state.max_index_count);
++   if (unlikely(spes_draw_log))
++      spes_draw_mark(cmd, false, indexCount * instanceCount);
+ }
+ TU_GENX(tu_CmdDrawIndexed);
+ 
