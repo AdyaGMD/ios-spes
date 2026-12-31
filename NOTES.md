@@ -1,3 +1,29 @@
+# Games: Geometry Dash installed and starts; shadow copies traced to Turnip; hands-free loop works, 2026-12-31 (evening)
+
+- Hands-free loop WORKS (observed 4 times): `tools/spes-loop.py run IMG` boots, the kernel (patch 0171, CI run
+  53022041868) unlocks, flicks, resets into Fastboot (PON 0x4 + PS_HOLD), OrangeFox pulls the log to research/loop/.
+  Images: `tools/spes-auto-image.sh KERNEL NAME SECS T0 ["sweetnull=GeometryJump,spesapp"]` (KERNEL = the file
+  xnu/out-0171/kernel.development.sweet). The UI is settled ~65 s after the timer starts: use 140 70 (was 240 110).
+  First all51 run (192446) was touched by hand: its numbers are not a baseline.
+- Root batches: `tools/spes-root-batch.sh NAME EDIT.sh --write` (or --rehearse) syncs research/spes-root-current.img
+  with the phone by block sums, edits a clone, fsck, installs only changed blocks, reads back. Rollbacks:
+  `tools/spes-root-sync.py rollback research/spes-bNN --write`.
+  b14 = NegroniGL.bundle (apps.local: GeometryJump), /redwood/lib/negronigl.dylib, /redwood/bin/{ngl_test,spesapp},
+  /Applications/GeometryJump.app, 3 launchd jobs. b15 = metal.log + telemetry files. b16 = exec bits of the game.
+  b17 = Turnip 1ea85ae2, open job at 107 s.
+- OBSERVED: ngl_test on the phone: GLES 3.2 Mesa 25.0.7, FD610, surface and layer self-tests PASS.
+- OBSERVED: Geometry Dash did not start at first because its executable was installed without the x bit (my error; IPAs
+  do not keep it). With it (all51g, 194345) it starts, then SIGSEGV at 0 after "deallocing CCES2Renderer". EXPECTED on
+  the 0171 kernel, which has no IOGLESBundleName (patch 0173); all52 must show whether that was all.
+- Shadow copies (metal.log, all51 193436): ~2860 shadow copies and ~457 Mtexel copied back in 5 s = 2.7 full screens a
+  submission. metal2vulkan's reason: "asks a dedicated allocation ... for host allocations". Cause (read in source):
+  Turnip tu_image.cc sets requiresDedicatedAllocation for any external handle type, host allocations included. Fixed in
+  userland/turnip-patches/0001 (Turnip 1ea85ae2, was f736dde2). NOT yet measured.
+- Kernel 0172 (display layers blended) + 0173 (GLES plug-in name): branch games, CI 53026182058 / 53026178354 started by
+  `tools/ci-kernel.sh games xnu/out-0173` (53023780978 got no machine). Then image all52.
+- Apps: Instagram (iOS 10+, not installed yet); Chess.com 4.10.46 needs iOS 17, cannot run here.
+- The partition backups went with the deleted folder; retaken 2026-12-31 in backup/20261231 (not in git).
+
 # Unattended test loop (0171 + tools/spes-loop.py); lost files restored, 2026-12-31
 
 - User deleted the old checkout; re-cloned to ~/Documents/iosspes. Branch `autotest` (from
