@@ -1,0 +1,42 @@
+spes: a refused GPU memory access is logged with its address and buffer, and the GPU goes on
+
+It used to be declared dead: frozen screen, DeviceLost, crashed apps (all54, all56 while PosterBoard made wallpapers).
+Linux msm_gpu_fault_handler resumes the same way.
+
+diff --git a/bsd/dev/spes_gpu_backend.h b/bsd/dev/spes_gpu_backend.h
+index 0589b3b..7301068 100644
+--- a/bsd/dev/spes_gpu_backend.h
++++ b/bsd/dev/spes_gpu_backend.h
+@@ -123,10 +123,32 @@ bool redwood_gpu_map(uint64_t address,uint64_t physical,bool ro) {
+ bool redwood_gpu_mapped(void) {
+  return redwood_gpu_ready() && spes_gpu_backend_sync();
+ }
++/*
++ * 0181: an address the GPU may not use. The SMMU ends that access (SCTLR CFCFG 0: a write is dropped, a read gives
++ * zeros) and the GPU goes on, so this is noted and cleared, as Linux msm_gpu_fault_handler does; it used to stop the
++ * GPU for good: a frozen screen and dead apps because of one write into a read-only imported picture. If the GPU does
++ * hang, the wait for its fence says so.
++ */
++static uint32_t spes_gpu_context_fault(uint32_t fs) {
++ static uint32_t count;
++ uint64_t at=touch_rd(sg.smmu,sg.context+0x60u)|(uint64_t)touch_rd(sg.smmu,sg.context+0x64u)<<32;
++ uint32_t how=touch_rd(sg.smmu,sg.context+0x68u);
++ if(++count<=24||count%1024==0){
++  int owner=spes_gpu_owner(at&~4095ull,4096);
++  uint64_t *leaf=owner<0?NULL:spes_gpu_leaf(at,false);
++  printf("SPES GPU: fault %u: FSR=%#x, a %s at %#llx (FSYNR0 %#x), buffer %#llx+%#llx, page entry %#llx; going on\n",
++      count,fs,(how&0x10u)?"write":"read",at,how,owner<0?0ull:sg.buffers[owner].base,
++      owner<0?0ull:sg.buffers[owner].size,leaf?*leaf:0ull);
++ }
++ touch_wr(sg.smmu,sg.context+0x58u,fs);
++ __asm__ volatile("dsb sy" ::: "memory");
++ return touch_rd(sg.smmu,sg.context+0x58u)&0x30u;      /* only a TLB conflict or lock fault that stays is fatal */
++}
+ /* The checks spes_gpu_retire made after every submission, made while waiting. */
+ static bool spes_gpu_faulted(void) {
+  uint32_t irq=touch_rd(sg.gpu,0x208cu),hw=touch_rd(sg.gpu,0x2084u),irq0=touch_rd(sg.gpu,0x804u),
+      gf=touch_rd(sg.smmu,0x48u),fs=touch_rd(sg.smmu,sg.context+0x58u);
++ if(fs&0xc00001feu)fs=spes_gpu_context_fault(fs);
+  return irq || hw || (irq0&0x31c002c2u) || gf || (fs&0xc00001feu);
+ }
+ bool redwood_gpu_done(uint32_t fence) {
