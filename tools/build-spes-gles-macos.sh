@@ -45,6 +45,16 @@ cp "$ngl/log.c" "$src/src/redwood-drm/log.c"
 sed -i '' -e 's/FD730/FD610/g' -e 's/freedreno A730/freedreno A610/' \
   -e 's/setenv("FD_MESA_DEBUG", "sysmem", 0)/setenv("FD_MESA_DEBUG", "sysmem,noubwc", 0)/' "$t/negronigl.c"   # as xnu/graphics/spes_gl_preflight.c
 grep -q 'strstr(renderer, "FD610")' "$t/negronigl.c"; grep -q '"sysmem,noubwc", 0' "$t/negronigl.c"
+# our display path waits for a surface's GPU fence (SweetFramebuffer.cpp, SweetSurfaceDrawn), so a present need not
+# glFinish: the game's next frame overlaps the GPU's work on this one. Files/env that ask glFinish still win.
+python3 - "$t/view.c" <<'PY'
+import sys
+p=sys.argv[1]; s=open(p).read()
+a='*why = "the kernel has no RedwoodWaitsForGPU (older than 0289): the IOSurface lock does not wait for the GPU";\n\t\treturn 1;'
+b='*why = "spes: the display waits for the GPU fence, the IOSurface lock does not";\n\t\treturn 0;'
+if b not in s:
+    assert s.count(a)==1; open(p,'w').write(s.replace(a,b))
+PY
 export PATH="$root/research/mesa-build/venv/bin:/opt/homebrew/opt/bison/bin:$PATH"
 cat > "$b/cross.ini" <<INI
 [binaries]

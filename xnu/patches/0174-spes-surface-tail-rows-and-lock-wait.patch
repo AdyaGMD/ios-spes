@@ -1,0 +1,82 @@
+spes: surfaces have the rows Turnip rounds up to, and their CPU lock waits for the GPU
+
+A linear image of Turnip's is a multiple of 4 rows; with the memory there metal2vulkan uses the surface itself
+instead of a copy (userland/metal-patches/m2v/0003). The lock waits up to sweetsurf_gpuwait ms (50; 0 = off) for the
+last submission that draws the surface, after iOSPlus10 0289, which lets NegroniGL present without glFinish.
+
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 09a77fc..b391046 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -371,6 +371,8 @@ RedwoodGPU::start(IOService * provider)
+ 	 * 0232)", so metal2vulkan's no-copy buffers were refused). msm requests only, one address space.
+ 	 */
+ 	setProperty("NegroniGPUABI", "msm 0x09 0x40-0x4c 0x7e, userptr 0x49, va shared");
++	/* 0174: the IOSurface CPU lock waits for the surface's GPU fence, so a library's glFlush is enough. */
++	setProperty("RedwoodWaitsForGPU", gSweetSurfGPUWait != 0 ? kOSBooleanTrue : kOSBooleanFalse);
+ 	setName("RedwoodGPU");
+ 	registerService();
+ 	return true;
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index d5e8269..9b0dcf3 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -26,6 +26,7 @@
+  * ignored (logged once per selector).
+  */
+ #include "SweetSurface.h"
++#include <kern/startup.h>
+ #include <kern/task.h>
+ 
+ #if defined(SWEET)
+@@ -533,6 +534,14 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
+ 		if (supplied < end) return kIOReturnBadArgument;
+ 		alloc = supplied;
+ 	} else {
++		/*
++		 * 0174: Turnip lays a linear image's rows out rounded up to 4. With the memory there,
++		 * metal2vulkan uses the surface itself instead of a copy of it. Nobody writes these rows.
++		 */
++		if (s->planeCount == 0) {
++			uint64_t rows = ((uint64_t)sweet_div_up(s->height, s->elementHeight) + 3) & ~3ull;
++			alloc = MAX(alloc, (uint64_t)s->offset + s->bytesPerRow * rows);
++		}
+ 		alloc = round_page(alloc);
+ 	}
+ 	if (alloc == 0 || alloc > SWEET_SURFACE_MAX_ALLOC) {
+@@ -1501,6 +1510,9 @@ sweet_surface_seed_out(SweetSurface *s, void *seedOut, bool bump)
+ 	return kIOReturnSuccess;
+ }
+ 
++/* How long a surface's CPU lock waits for the GPU's last submission that draws it, in ms (RedwoodGPU.cpp publishes it). */
++TUNABLE(uint32_t, gSweetSurfGPUWait, "sweetsurf_gpuwait", 50);
++
+ /* Retained surface this client created or looked up, or NULL. */
+ static SweetSurface *
+ sweet_surface_held(IOLock *lock, OSArray *refs, uint32_t id)
+@@ -1527,6 +1539,13 @@ IOSurfaceRootUserClient::trapLock(void *id, __unused void *options, void *seedOu
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
++	/*
++	 * 0174: a program that locks a surface to read it sees the GPU's last frame whole (iOSPlus10 0289):
++	 * applications flush without waiting now. No lock is held here. sweetsurf_gpuwait=0 turns it off.
++	 */
++	if (gSweetSurfGPUWait != 0) {
++		(void)SweetSurfaceDrawn(s, MIN(gSweetSurfGPUWait, 500u));
++	}
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
+ 	s->release();
+ 	return ret;
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 8225088..2fa2e24 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -85,6 +85,7 @@ void sweet_scanout_set_geometry(uint32_t width, uint32_t height);
+ 
+ /* Whether the GPU is done with the surface's pixels, waiting up to that long (RedwoodGPU.cpp). */
+ bool SweetSurfaceDrawn(SweetSurface *surface, uint64_t milliseconds);
++extern uint32_t gSweetSurfGPUWait;     /* 0174 */
+ 
+ #endif /* SWEET */
+ #endif /* _SWEET_SURFACE_H */

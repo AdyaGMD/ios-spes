@@ -8,7 +8,7 @@ set -euo pipefail
 [[ $# == 5 ]] || { echo 'usage: build-spes-metal-macos.sh IOSPLUS10 IOS_FLAME METAL2VULKAN IOS_SDK TURNIP_DYLIB' >&2; exit 2; }
 ip10=$(cd "$1" && pwd); flame=$(cd "$2" && pwd); m2vrepo=$(cd "$3" && pwd); sdk=$(cd "$4" && pwd); turnip=$(cd "$(dirname "$5")" && pwd)/$(basename "$5")
 root=$(cd "$(dirname "$0")/.." && pwd); pin=${IP10_PIN:-1910109}   # flame 0008-0015: refusal log, MSL source libraries, argument buffers, WebGL (c0a451f: 0001-0007)
-b="$root/research/metal-build-$pin"
+b="${METAL_BUILD_DIR:-$root/research/metal-build-$pin}"
 [[ $(git -C "$ip10" rev-parse --short=7 HEAD) == "$pin" ]] || { echo "iOSPlus10 not at $pin" >&2; exit 1; }
 git -C "$flame" cat-file -e 745c4341af86089efb0df851fa8a27fb8face624^{commit}
 git -C "$m2vrepo" cat-file -e 720ef1ce9ae2a2068999a8675717418b9416283e^{commit}

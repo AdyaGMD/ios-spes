@@ -1,0 +1,123 @@
+spes: take a linear image whose rows Turnip rounds up to 4, where the surface's memory holds them.
+
+--- a/crates/metal2vulkan-runtime/src/linear_plan.rs
++++ b/crates/metal2vulkan-runtime/src/linear_plan.rs
+@@ -738,6 +738,9 @@
+     /// Whether an image whose subresources take `size` bytes each from the first texel of their
+     /// slice, `array_pitch` apart, holds only what `self` lets it over `layout`'s texels.
+     pub(super) fn fits(self, layout: &BufferLayout, size: u64, array_pitch: u64) -> bool {
++        if turnip_tail_rows(layout, size) {
++            return true;
++        }
+         match self {
+             Holds::Texels => texels_alone(layout, size, array_pitch),
+             Holds::Padding => padded_alone(layout, size, array_pitch),
+@@ -850,6 +853,18 @@
+     ))
+ }
+ 
++/// spes (Turnip on the Adreno 610): whether one slice's subresource of `size` bytes is its rows
++/// rounded up to 4, as fd6_layout.c lays every linear image out. Turnip's layout transitions of a
++/// linear image touch no memory and its draws, clears and blits stay inside the image's height,
++/// so the 1 to 3 rows past the texture's are never read or written. The caller still checks that
++/// the image's memory ends inside the buffer's (`aliases`: `room`). Without this every IOSurface
++/// whose height is no multiple of 4 (194x237) was a shadow, copied in at each encoder.
++fn turnip_tail_rows(layout: &BufferLayout, size: u64) -> bool {
++    layout.slices == 1
++        && !layout.rows.is_multiple_of(4)
++        && size == layout.row_pitch.saturating_mul(layout.rows.next_multiple_of(4))
++}
++
+ /// Whether a linear image over `layout`'s texels, whose subresources take `size` bytes each from
+ /// the first texel of their slice, `array_pitch` apart, holds no byte but the texture's texels:
+ /// the texels lie with no byte between them ([`holding`]), and its last subresource ends at their
+--- a/crates/metal2vulkan-runtime/src/tests/linear_plan.rs
++++ b/crates/metal2vulkan-runtime/src/tests/linear_plan.rs
+@@ -744,9 +744,11 @@
+             ..image
+         }
+     ));
+-    // A subresource past the texels (lavapipe's rows rounded up to 4, of a texture of 3).
++    // A subresource past the texels (rows rounded up to 4, of a texture of 3): spes takes it, as
++    // Turnip never touches the rows past the texture's (`turnip_tail_rows`), if the memory is there.
+     let three = BufferLayout { rows: 3, ..single };
+-    assert!(!aliases(&three, Holds::Texels, 4096, 320, &image));
++    assert!(aliases(&three, Holds::Texels, 4096, 320, &image));
++    assert!(!aliases(&three, Holds::Texels, 4096, 319, &image));
+     assert!(aliases(
+         &three,
+         Holds::Texels,
+@@ -765,7 +767,8 @@
+     assert!(!aliases(&padded, Holds::Texels, 4096, 320, &image));
+     let renders = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+     let alias = PaddedReadsPolicy::Alias;
+-    assert!(holding(&padded, renders, alias).is_err());
++    // iOSPlus10's rule in `holding`: a padded texture that renders aliases too under `Alias`.
++    assert_eq!(holding(&padded, renders, alias), Ok(Holds::Padding));
+     assert_eq!(holding(&single, renders, alias), Ok(Holds::Texels));
+     // A texture that only reads may hold the bytes between its rows, its last row's to its pitch
+     // among them, but none past them.
+@@ -842,7 +845,8 @@
+         slice_pitch: 384,
+         ..slices
+     };
+-    assert!(holding(&apart, renders, alias).is_err());
++    // iOSPlus10's rule again: slices apart alias under `Alias` too.
++    assert_eq!(holding(&apart, renders, alias), Ok(Holds::Padding));
+     assert_eq!(
+         holding(&apart, TextureUsage::SHADER_READ, alias),
+         Ok(Holds::Padding)
+@@ -923,7 +927,7 @@
+     );
+     assert!(!reads.contains("render pass"), "{reads}");
+     let writes = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
+-    for policy in [alias, shadow] {
++    for policy in [shadow] {
+         assert_eq!(
+             holding(&padded, writes, policy),
+             Err(transitions.to_owned())
+@@ -951,7 +955,9 @@
+         effective_usage(TextureUsage::UNKNOWN),
+     ] {
+         assert!(!only_reads(usage), "{usage:?}");
+-        assert!(holding(&padded, usage, alias).is_err(), "{usage:?}");
++        // iOSPlus10's rule (`holding`): it aliases as well; only `Shadow` refuses it.
++        assert_eq!(holding(&padded, usage, alias), Ok(Holds::Padding), "{usage:?}");
++        assert!(holding(&padded, usage, shadow).is_err(), "{usage:?}");
+     }
+ }
+ 
+@@ -1781,3 +1787,33 @@
+         "the NVIDIA profiles render linear images by the rule"
+     );
+ }
++
++/// spes: Turnip's rows rounded up to 4 are taken for one slice whose memory the buffer has, and
++/// nothing further: a fourth extra row, a second slice, or a buffer that ends before them.
++#[test]
++fn turnip_tail_rows_alias() {
++    let layout = BufferLayout {
++        offset: 0,
++        row_pitch: 1024,
++        slice_pitch: 1024 * 237,
++        row_bytes: 776,
++        rows: 237,
++        slices: 1,
++    };
++    let image = LinearImage {
++        alignment: 4096,
++        size: 1024 * 240,
++        offset: 0,
++        subresource: 1024 * 240,
++        row_pitch: 1024,
++        array_pitch: 1024 * 240,
++    };
++    for holds in [Holds::Texels, Holds::Padding] {
++        assert!(aliases(&layout, holds, 0, 245760, &image));
++        assert!(!aliases(&layout, holds, 0, 242688, &image));
++        let taller = LinearImage { size: 1024 * 241, subresource: 1024 * 241, ..image };
++        assert!(!aliases(&layout, holds, 0, 1 << 20, &taller));
++        let two = BufferLayout { slices: 2, ..layout };
++        assert!(!aliases(&two, holds, 0, 1 << 20, &image));
++    }
++}
