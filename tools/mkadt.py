@@ -69,14 +69,16 @@ def d22ap_product(path=D22AP_ADT):
             over = {'artwork-display-gamut': gamut}
             if SCALE == 2:
                 over['artwork-scale-factor'] = u32(2)
+                over['artwork-device-subtype'] = u32(1792)
             if oled is not None:
                 over['oled-display'] = u32(int(oled))
             return [(k, over.get(k, v))
                     for k, f, v in c.props if not f and k not in ('name', 'AAPL,phandle')]
     raise SystemExit(f'{path}: no /product node')
 
-# SPES_SCALE=2: 375x812 points drawn as 750x1624, enlarged by the display (kernel boot-arg spesscale=2, patch 0180).
+# SPES_SCALE=2: the iPhone 11's 414x896 points at 2x, enlarged by the display (kernel boot-arg spesscale=2, 0180, 0182).
 SCALE = int(os.environ.get('SPES_SCALE', '3'))
+CANVAS = {3: (1125, 2436), 2: (828, 1792)}[SCALE]
 u32 = lambda *v: struct.pack('<%dI' % len(v), *v)
 u64 = lambda *v: struct.pack('<%dQ' % len(v), *v)
 cstr = lambda s: s.encode() + b'\0'
@@ -211,8 +213,8 @@ def build(seed=None, qemu=False, highmem=False, device="topaz", memory=None):
             ph(),
             ('device_type', cstr('display-subsystem')),
             ('compatible', cstr('sweet,display')),
-            ('canvas-width', u32(375 * SCALE)),
-            ('canvas-height', u32(812 * SCALE)),
+            ('canvas-width', u32(CANVAS[0])),
+            ('canvas-height', u32(CANVAS[1])),
         ])])
 
     fbcon = node('sweet-fbcon', [

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build an unattended test image: the current daily-driver boot arguments + spesauto (kernel patch 0171).
 #   spes-auto-image.sh KERNEL NAME [SECS=240] [T0=110] [MORE_ARGS...]   -> shim/out/spes-ios-graphics-NAME.img
-# SPES_SCALE=2 in the environment: iOS draws 750x1624 instead of 1125x2436.
+# SPES_SCALE=2 in the environment: iOS draws 828x1792 instead of 1125x2436.
 # Never touches the phone. Refuses a boot line that XNU's 608-byte field would cut short.
 set -euo pipefail
 [[ $# -ge 2 ]] || { sed -n 2,5p "$0" >&2; exit 2; }

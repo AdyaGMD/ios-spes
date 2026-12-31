@@ -20,10 +20,18 @@
   375x812 points), the MDP's scaler enlarges 720x1600 to 1080x2400. NOT TESTED when written.
 - RUNNING when written: CI for f05f97b (0171-0181) -> xnu/out-0181, then all57 (auto) and all57play, both SPES_SCALE=2;
   numbers in research/ci-0181.out, log in research/loop/. Root on the phone: b23 (rollback research/spes-b23).
+- OBSERVED all57 (0181 kernel, CI 53037597303, SPES_SCALE=2 at 750x1624, log 211137): the scaler works (pipe was 1080x2400,
+  scaler version 0x3000); home screen 10.8 ms GPU a submission (64 before), Geometry Dash + UI 80-88 submissions/s at 9.6 ms
+  (42-56 at 23 before), no fault, 0 held back, no crash of the game. But 750x1624 is no screen UIKit knows: red status
+  bar, icons shifted, App Library too wide. And only ~28 frames/s while scrolling with the GPU ~70 % idle.
+- 0182: 828x1792 (iPhone 11, artwork subtype 1792) for spesscale=2; frames reach the pipe when the GPU is done instead of at
+  the next vsync (read in source: pick-up at one vsync + shown at the next = 30/s at most). In CI when written -> all58.
+- AegirPoster aborts ~25-45 times while PosterBoard remakes wallpapers (after each screen size change), also before today:
+  it is not on the Metal client list. Not looked into.
 - Earlier the same night: b19/b20 = NegroniGL sysmem (stable, 40-46 submissions/s) against tile mode (translation fault, log
   201602): sysmem kept. CI 53031481639/53031484894 (0176), 53033570032/53033574116 (0177).
 - Tools: spes-root-peek.sh OUTDIR PATH... (files off the phone's root), ci-kernel.sh races two runner types.
-- Wrong strip ~18 panel pixels wide at the right edge in the log's pictures (1125 wide drawing): not looked into.
+- The odd strip at the right edge of the log's pictures is the console cutting lines at 255 characters, not the screen.
 
 # Geometry Dash runs on the GPU; two causes of its later crash found, 2026-12-31 (night)
 

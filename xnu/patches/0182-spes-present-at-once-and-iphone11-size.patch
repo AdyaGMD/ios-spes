@@ -1,0 +1,113 @@
+spes: frames go to the panel when the GPU is done (60 frames/s possible, was 30); spesscale=2 is 828x1792 as the iPhone 11
+
+sweetfb_eager=0: frames are picked up at a vsync, as before.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 41ce484..2166290 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -193,6 +193,7 @@ public:
+ 	void          enlarge(void);
+ 	uint32_t      fPanelW, fPanelH;
+ 	bool          fEnlarged;
++	bool          fEager;         /* 0182: a frame goes to the pipe when the GPU is done, not at the vsync after */
+ 	uint64_t      fFlipCount;     /* 0179: the vsync count when the last flip was asked for (it happens at the next) */
+ 	uint32_t      fOffWaits, fOffLate;
+ 	uint64_t      fOffTime;
+@@ -312,19 +313,17 @@ AppleCLCD::start(IOService *provider)
+ 		fLogicalH = SWEET_FB_LOGICAL_H;
+ 	}
+ 	/*
+-	 * 0180: the same 375x812 points at 2 pixels a point (750x1624, an iPhone 11 with Display Zoom) instead of 3: 44 %
+-	 * of the pixels to draw. The 720x1600 in the middle fill the panel, enlarged 1.5 times. The device tree says the
+-	 * same (mkadt.py SPES_SCALE=2).
++	 * 0180: 2 pixels a point instead of 3. 0182: as the iPhone 11 (828x1792, 414x896 points, 54 % of the pixels to
++	 * draw), because UIKit has no status bar for 750x1624; all of it fills the panel, 1.30 times wider and 1.34 times
++	 * higher. The device tree says the same (mkadt.py SPES_SCALE=2).
+ 	 */
+ 	fPanelW = fWidth;
+ 	fPanelH = fHeight;
+ 	int scale = 3;
+ 	PE_parse_boot_argn("spesscale", &scale, sizeof(scale));
+ 	if (scale == 2 && !native && fWidth == 1080 && fHeight == 2400) {
+-		fLogicalW = 750;
+-		fLogicalH = 1624;
+-		fWidth = 720;
+-		fHeight = 1600;
++		fLogicalW = fWidth = 828;
++		fLogicalH = fHeight = 1792;
+ 	}
+ 	/* x rounded down to 4 pixels: the panel window must start 16-byte aligned for the MDP fetch (Topaz 0114) */
+ 	fOffX = ((int32_t)(fLogicalW - fWidth) / 2) & ~3;
+@@ -433,6 +432,9 @@ AppleCLCD::start(IOService *provider)
+ 	uint32_t hz = 10;
+ 	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
++	int eager = 1;
++	PE_parse_boot_argn("sweetfb_eager", &eager, sizeof(eager));
++	fEager = eager != 0 && fDirect && fFlushTicks == 1;
+ 	thread_t presenterThread;
+ 	if (kernel_thread_start(&AppleCLCD::presenterMain, this, &presenterThread) != KERN_SUCCESS) {
+ 		IOLog("SWEET FB: could not start presenter\n");
+@@ -975,6 +977,14 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	fDirty = true;
+ 	fMissed = 0;
+ 	sweet_fb_swap_count++;
++	if (fEager) {
++		/*
++		 * The pipe takes a new address at the vsync after it is written. Picking frames up at a vsync showed them
++		 * at the one after: with CoreAnimation's two buffers, 30 frames a second at most.
++		 */
++		fPresentReady = true;
++		IOLockWakeup(fLock, &fPresentReady, true);
++	}
+ 	IOLockUnlock(fLock);
+ }
+ 
+@@ -1181,11 +1191,29 @@ AppleCLCD::present(const uint8_t *rec, SweetSurface **surfaces)
+ 	}
+ 	/* Serialize panel writes with power-off fading, never with the GPU wait. */
+ 	IOLockLock(fLock);
++	if (fEager) {
++		/* The frame before must have been taken, or it would never be seen. */
++		AbsoluteTime limit;
++		clock_interval_to_deadline(50, kMillisecondScale, &limit);
++		while (!fPowerOff && fVsyncCount <= fFlipCount &&
++		    IOLockSleepDeadline(fLock, &fFlipCount, limit, THREAD_UNINT) != THREAD_TIMED_OUT) {
++		}
++	}
+ 	if (fPowerOff) { IOLockUnlock(fLock); return true; }
+ 	if (fDirect && directPresent(rec, surfaces)) {
+ 		IOLockUnlock(fLock);
+ 		return true;
+ 	}
++	if (fEager) {
++		/* Copied into what the panel shows: right after a vsync, ahead of the scan, as before. */
++		AbsoluteTime limit;
++		uint64_t count = fVsyncCount;
++		clock_interval_to_deadline(50, kMillisecondScale, &limit);
++		while (!fPowerOff && fVsyncCount == count &&
++		    IOLockSleepDeadline(fLock, &fFlipCount, limit, THREAD_UNINT) != THREAD_TIMED_OUT) {
++		}
++		if (fPowerOff) { IOLockUnlock(fLock); return true; }
++	}
+ 
+ 	const bool composed = composeLayers(rec, surfaces);
+ 	bool shown = composed;  /* panel memory now holds something of this frame */
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index ed4a8af..4e3930d 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -442,10 +442,8 @@ SweetHIDTouch::start(IOService *provider)
+ 	int scale = 3;
+ 	PE_parse_boot_argn("spesscale", &scale, sizeof(scale));
+ 	if (scale == 2 && !native) {             /* as SweetFramebuffer.cpp */
+-		fLogicalW = 750;
+-		fLogicalH = 1624;
+-		fWindowW = 720;
+-		fWindowH = 1600;
++		fLogicalW = fWindowW = 828;
++		fLogicalH = fWindowH = 1792;
+ 	}
+ 	fOffX = ((fLogicalW - fWindowW) / 2) & ~3;       /* as SweetFramebuffer.cpp: 16-byte aligned panel window */
+ 	fOffY = (fLogicalH - fWindowH) / 2;
