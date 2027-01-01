@@ -1,12 +1,11 @@
-# START HERE: handoff to the next agent, 2027-01-01 (18:35)
+# START HERE: handoff to the next agent, 2027-01-01 (19:50)
 
-Phone: in OrangeFox recovery (`ro.product.device` == `spes`), running **`shim/out/spes-ios-graphics-all74.img`** (kernel `0198`
-`surface-shared-push-seed` + boot arg `spesgpucensus=0`, SHA256
-`d767782a3ccdaffcb5257c524ebcc580f742d21409055a6baf988de4609dfe55`, `591/607` bytes, `spesubwc=1`, `spesauto=140`).
+Phone: in OrangeFox recovery (`ro.product.device` == `spes`), root **`b112b-bar-range`** (`NegroniMetal` SHA256 `6b3164cd...`, `NegroniGL` `5d0f9f0e...`, `Turnip` `259fb3e6...`, `m2v/0013` reverted, `frontend/0014..0015`, `SPES_FAST_BAR=1`, `GeometryJump` `FD_MESA_DEBUG=gmem`, safe `compositor`). Best boot image: **`shim/out/spes-ios-graphics-all75.img`** (kernel `0199` `spesgpucensus=0` default + `2436×1125` UBWC size bump, SHA256
+`1a353fb38b377f4c74d4eb4d9ef1735133ecb8d571fcbb5b3fa24a92bf589fff`, `575/607` bytes, `spesubwc=1`, `spesauto=140`).
 Focus: **constant 60 fps Home Screen AND Geometry Dash 60 fps** in **hands-free** loops; visual fixes parked, volume slider dropped.
 Full resolution only (`1125x2436`). Target 16.67 ms a frame.
 
-Observed (2027-01-01 speed runs `b93`–`b110`, logs in `research/loop/` and peeks in `research/loop/peek/`):
+Observed (2027-01-01 speed runs `b93`–`b111`, logs in `research/loop/` and peeks in `research/loop/peek/`):
 - **`b93-gd-work`** (`all73`, `SPES_METAL_DRAWS=gd-draws.txt`, `peek-b93/gd-draws.txt` 4.6 MB, 6,999 unique ENCs):
   - Home Screen (`<100 s`): `177` `1125×2436` ENCs (`103` `load 1`, `177` `store 1`), top by clipped px:
     `PBGRABsovXm_TcmaA2LlnXhf` (`330.5 Mpx`, `n=472`), `PBGRAXm_TimgBvcmA2Xhfn_Isrc` (`200.1 Mpx`, `n=73`),
@@ -64,7 +63,19 @@ Observed (2027-01-01 speed runs `b93`–`b110`, logs in `research/loop/` and pee
   - **`GPU worked` `5,457–5,604 → 3,758–3,855 us` (`-31%`)**, `ccu-busy` **`2,198 → 1,474 M` (`-33%`)**, `rb-busy` **`2,189 → 1,821 M` (`-17%`)**, `sp-busy` **`1,924 → 1,573 M` (`-18%`)**, `tp-busy` **`1,881 → 1,527 M` (`-19%`)**.
   - `ctc` in GD: **`2,895–3,484 us`** (`mean 5,638 us` overall, down from `7,364 us`); `3v` **`7–31 → 1–4`**, `4v` **`0`**, `polls busy` **`43–131 → 10–28`**, `drawn while shown` **`42–122 → 7–15`**, rock-solid **`234–241 f/5 s`**!
   - **`SWEET TR:` smoking gun for the remaining `54–60` `2v` frames**: `GD` (`pid 315`) is **100.0% locked 60.0 fps (`0/52` > 20 ms)** submitting at `v + 7.3..10.4 ms` (`p50=8.6 ms`), and **`11/11` missed vsyncs** are `backboardd` calling `SwapWait` (`d`) at `v + 6.3..8.3 ms` — **0.9–1.5 ms before `GD` submits** — even though `BB` finishes in `p50=4.2 ms` (`e->g p50=2.2 ms`).
-- **Next**: shift `backboardd`'s `vsync` / `SwapWait` wake phase ~`3 ms` later (kernel `0200`) so `GD` lands before `BB` checks -> **`300/300` (60.0 fps locked GD)**!
+- **`b111-home-fast-f16`** (`all75.img`, pure Home Screen/Library test of `m2v/0013` fast FP16; **reverted `m2v/0013`**):
+  - Crisp `shots-all75-b111-home-fast-f16.png`; `fs-alu` dropped **`11,476–12,926 → 9,200–9,798 M` (`-22.5%`)**, `fs-alu16` **`6.5% → 66.5%`**, **but** `ops/sp` still dropped **`4.64 → 3.28` (`-29%`)** (per-op `f32→f16→f32` conversions break `ir3` packing even without `NoContraction`/`Fma(x,y,-0.0)`), raising `sp-busy` **`2,510–2,756 → 2,802–2,986 M`**, `rp5` **`14.3 → 15.0–15.2 ms`**, `rp12` **`20.0–23.4 → 24.5–25.1 ms`**, `GPU worked` **`15.8–17.2 → 17.1–19.0 ms`** (pace tied at `145–157 f/5 s`). `spes diag: nobox 6815` corresponds to `48v`/`24v` rounded-rect `A2Xhf` draws. Reverted `m2v/0013` to recover `~1.5 ms/frame` on Home Screen.
+- **`b110b-gd-clean`** (`all75.img`, `m2v/0013` removed, `NegroniMetal` `afb32c5c...`, `shots-all75-b110b-gd-clean.png` crisp):
+  - `SWEET TR:` block 1 hit **34 `f` in 33 vsyncs (100% locked 60.0 fps!)** with `busy=100`, `d_hb-v p50=14.7 ms`, `f` locked to `v + 0.0 ms`; overall `192–256 f/5 s` (`223–256` early, `3v 12–39`), `GPU worked 3.67–3.84 ms`, `uche-mem-latency 535–564 M`, `uche-read-tp 0.1 M`. Exposed small bar-size leak `rp4 dr8 kpx5375` / `rp3 dr7 kpx2699`.
+- **`b112b-bar-range`** (`all75.img`, **`frontend/0015-spes-bar-size-range.patch`**, `NegroniMetal` `6b3164cd...`, `shots-all75-b112b-bar-range.png` crisp):
+  - **Best clean GD baseline**: `rp4 dr8 kpx5375`: `51→0`, `rp3 dr7 kpx2699`: `39→0`; `spes diag: nobox 568 noinst 0 bardrop 10419 lazyskip 5652`, `fills held 5902 hidden 5838 loadskip 2842`.
+  - Steady state: **`229–239 f/5 s`** (`166–180` `1v`, `52–59` `2v`, `3–9` `3v`, `0` `4v`), `polls busy 0–31`, `drawn while shown 0–4`, `CBs 1895–1928`, `GPU worked 3.75–3.84 ms`, `ctc 3.07–3.87 ms`, `uche-mem-latency 533.0 M`, `uche-read-tp 0.1 M`, `tp-stall-uche 0.1 M`.
+- **`b113-gd-grace`** (`all76.img` = `kernel 0200` `spesgrace_us=11500`, `shots-all76-b113-gd-grace.png` crisp; **do not keep**):
+  - Regressed to **`180–205 f/5 s`** (`106–135` `1v`, `26–44` `2v`, `26–47` `3v`), `GPU worked 3.95 ms`.
+  - **Key `SWEET TR:` discovery (across `b100`, `b101`, `b109c`, `b110`, `b110b`, `b112b`, `b113`)**:
+    - EVERY 100%-locked 60.0 fps block (`b101 b1`, `b110 b0`, `b110b b1`) had **`f` at `v + 0.0 ms`** and **`polls busy = 100–104`**.
+    - EVERY 76% / 65% block (`b110 b1`, `b112b b0/b1`, `b113 b0/b1`) had **`f` flipping mid-frame (`g == f`)** under `sweetfb_eager=1` (`0182`), causing `fVsyncCount > fFlipCount` on the next vsync so `swapPending` (`0194`) returned `done` (`busy = 0–14`), collapsing CoreAnimation's 3-buffer pipeline into a creeping beat that skips a vsync every 3–5 frames!
+- **Next**: test **`sweetfb_eager=0`** on `kernel 0199` (`all77-eager0.img`) so `presenter()` flips ONLY at `v + 0.0 ms` (`fFlipCount == fVsyncCount` every frame, self-healing 3-buffer lock at **300/300 = 60.0 fps GD**), then capture clean Home Screen baseline (`m2v/0013` removed, `frontend/0014..0015`) and attack `rp12` (`20–23 ms` → `<16 ms`).
 - **Next steps to hit 300/300 in GD and 60 fps on Home/Library**:
   - GD: eliminate the alternating `rp2 dr4 kpx5352` (`ENC 7` materializing on odd frames) and reduce the linear 90°-rotated `2436×1125` (`bpr 9984`) read/write cost (`rb-stall-cwrite 270 M`, `uche-mem-latency 505 cy`) — e.g., UBWC/tiled drawable or avoiding 90° linear sampling.
   - Home/Library: `rp5` (`14.3 ms`) is already `< 16.67 ms`; `rp12` (`20–23 ms`, `4.56` full screens/frame) is GPU-bound in `TcmaA2LlnXhf` (`482 Mpx`), `TimgBvcmA2Xhfn_Isrc` (`200 Mpx`), and `2d-px` (`3.53 M/frame`). Also consider defaulting `spesgpucensus` to `0` in a future kernel patch (`0199`).

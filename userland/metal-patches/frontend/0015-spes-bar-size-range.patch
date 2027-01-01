@@ -1,0 +1,34 @@
+spes: match bar pill textures/targets by small size range (eliminates rp4 dr8 kpx5375 / rp3 dr7 kpx2699)
+
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -913,7 +913,10 @@
+  return on;
+ }
+ static bool spesIsBarSize(NSUInteger w,NSUInteger h) {
+- return (w==17 && h==629) || (w==5 && h==81) || (w==7 && h==83);
++ return (w>=12 && w<=22 && h>=600 && h<=650) || (w>=4 && w<=10 && h>=70 && h<=100);
++}
++static bool spesIsBarTex(NSUInteger w,NSUInteger h) {
++ return w>=12 && w<=22 && h>=600 && h<=650;
+ }
+ static bool spesIsBarChainB(NSUInteger w,NSUInteger h) {
+  return (w==144 && h==308) || (w==146 && h==310);
+@@ -1554,7 +1557,7 @@
+ }
+ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
+  if(_spesDrop)return;
+- if(spesFastBar() && _again && _now.texture[3] && _now.texture[3].width==17 && _now.texture[3].height==629){gSpesLazySkip++;return;}
++ if(spesFastBar() && _again && _now.texture[3] && spesIsBarTex(_now.texture[3].width,_now.texture[3].height)){gSpesLazySkip++;return;}
+  if(_spesLazy && ![self spesMaterialize])return;
+  gDraws++;self.commandBuffer->encodedWork.draws++;
+  if(![self drawAllowed])return;
+@@ -1576,7 +1579,7 @@
+ - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
+                 instanceCount:(NSUInteger)i baseVertex:(NSInteger)v baseInstance:(NSUInteger)bi {
+  if(_spesDrop)return;
+- if(spesFastBar() && _again && _now.texture[3] && _now.texture[3].width==17 && _now.texture[3].height==629){gSpesLazySkip++;return;}
++ if(spesFastBar() && _again && _now.texture[3] && spesIsBarTex(_now.texture[3].width,_now.texture[3].height)){gSpesLazySkip++;return;}
+  if(_spesLazy && ![self spesMaterialize])return;
+  gDraws++;self.commandBuffer->encodedWork.draws++;
+  if(![(id)b isKindOfClass:[NBBuffer class]]){noteSkipped(b?@"drawIndexedPrimitives: foreign index buffer":@"drawIndexedPrimitives: nil index buffer",true);return;}
