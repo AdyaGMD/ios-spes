@@ -1,0 +1,66 @@
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 0eb7a36..28d45f3 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -1282,6 +1282,17 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 			 */
+ 			continue;
+ 		}
++		if (b->surface != NULL && b->pushed == 0 && b->surface->pushedOnce &&
++		    (b->surface->ownGPU || trust_seed) && locked == b->surface->pushedSeed) {
++			/*
++			 * 0198: a fresh gpu_buffer handle over a GPU-drawn or write-locked surface whose seed has
++			 * not moved since the surface itself was last pushed out of the cache (fixes Geometry Dash
++			 * flushing 295 "new" 11 MB surfaces per 5 s, 2.6-3.0 ms/sub holding gGPULock).
++			 */
++			b->seed = locked;
++			b->pushed = began;
++			continue;
++		}
+ 		if (b->surface != NULL) {
+ 			(b->pushed == 0 ? gGPUStat.firstPush : locked != b->seed ? gGPUStat.seedPush : gGPUStat.timePush)++;
+ 		}
+@@ -1293,6 +1304,8 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 			if (b->surface != NULL) {
+ 				b->seed = locked;       /* as it was before the look, so a write during it counts */
+ 				b->pushed = began;
++				b->surface->pushedOnce = true;
++				b->surface->pushedSeed = locked;
+ 			}
+ 			continue;                       /* only the pages written since the last push */
+ 		}
+@@ -1310,6 +1323,8 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 			}
+ 			b->seed = seed;
+ 			b->pushed = began;
++			b->surface->pushedOnce = true;
++			b->surface->pushedSeed = seed;
+ 		} else if (!b->host && (!b->seen || !gGPUCached)) {
+ 			continue;                       /* (the program's own pages, 0x49: every time) */
+ 		}
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index b6bab3e..ed9f237 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -386,6 +386,8 @@ sweet_surface_alloc(void)
+ 	s->externalBase = 0;
+ 	s->scanoutSlot = -1;
+ 	s->creator = proc_selfpid();
++	s->pushedOnce = false;
++	s->pushedSeed = 0;
+ 	s->state = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryKernelUserShared, page_size, page_size);
+ 	if (s->state == NULL) {
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 3cd9032..22aed0d 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -51,6 +51,8 @@ public:
+ 	bool                      ubwc;         /* compressed by the GPU: SPES_UBWC_* below (0190) */
+ 	bool                      ownGPU;       /* its maker handed it to the GPU itself: it draws there, not here (0185) */
+ 	bool                      seenLocked;   /* unlocked for writing at least once: trust seed, skip 50 ms re-flush (0197) */
++	bool                      pushedOnce;   /* flushed out of the CPU cache at least once (0198) */
++	uint32_t                  pushedSeed;   /* surface write-unlock seed at the last flush (0198) */
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
