@@ -1,4 +1,44 @@
-# START HERE: handoff to the next agent, 2027-01-01 (13:45)
+# START HERE: handoff to the next agent, 2027-01-01 (14:55)
+
+Phone: root **b79-nv12-srgb** (rollback: `tools/spes-root-sync.py rollback research/spes-b79-nv12-srgb --write`), in OrangeFox
+recovery (`ro.product.device` == `spes`), running **`shim/out/spes-ios-graphics-all72.img`** (kernel `0197` `trust-surface-seed`, `spesubwc=1`, `spesauto=140`).
+Focus: **speed** (video playback + whole-iOS GPU work) in **hands-free** loops; visual fixes and right-side volume slider parked/dropped.
+Full resolution only (`1125x2436`: lowering it is "cheating" to the user). Target 17 ms a frame.
+
+Observed (2027-01-01 speed runs `b76`–`b80`, logs in `research/loop/` and `research/loop/peek/peek-b{76,79,80}/`):
+- **`b76-drawlog`** (`all71.img`, `SPES_METAL_DRAWS=mdraws.txt`, `TU_SPES_DRAW_LOG=tdraws.txt`):
+  - Home Screen hit **`16.51–16.94 ms/frame` GPU** (`mean ctc = 19.55 ms` delta over `n=620..1529`) even with logging ON.
+  - `mdraws.txt` (11 MB, 63,134 lines) showed during `video` (`t=125000..134000`, 150 ENCs): ONLY `PBGRAXm_A2Xhf fixed_frag_lph_cph` (`526.0 MPx`, 396×) and `PBGRAXm_TimgA2Xhf_Ixrg fixed_frag_lph_cph` (`281.6 MPx`, 428×, `1280x720:f80` + `1125x1293:f80`) — zero `f500` fragment passes!
+  - `WebKit.GPU` (`b79` `metal.log`): compiled only `2` pipelines (`5` shaders, `47 ms`), first frame `353 ms`.
+- **`b77-nv12-kernel`** (`all71.img`, `m2v/0008` dedicated zero-`UDiv` `OwnedModule::YCbCrConvertNv12`, clean env `TU_DEBUG=noconform,noubwc,sysmem`):
+  - `WKWebView` hit launch race (`error 3 Media failed to decode`); **`AVPlayer` `1280x720` ONLY (`0` compute dispatches, Row 9)**:
+    **`rb-busy = 527M`, `sp-busy = 523M`, `fs-alu = 1,201.6M`, `fs-alu16 = 0.0M`, `uche-read-sp = 0.0M`, `GPU worked = 3.29 ms/frame`!**
+  - Home Screen `15.84–19.87 ms` GPU (`mean ctc = 20.88 ms`, up to `56` frames/5 s hitting 1 vsync).
+- **`b78`** (`all71.img`, `b77` root re-run): `WKWebView` decoded `390 frames` (`228 dropped`, 20% fewer drops than `b75`), `shots-all71-b78.png` crisp RGB on both players. `69` `640x360` dispatches (`248,400` groups): `fs-alu = 18.2B`, `fs-alu16 = 1.78B`, `uche-read-sp = 5.2M`, `GPU = 33.8 ms`.
+- **`b79-nv12-srgb`** (**current root**; `all71.img`, `m2v/0009` `YCbCrConvertNv12(YCbCrOutput)` + direct `Pow` sRGB, `frontend/0011` `ycbcr` log):
+  - `peek-b79/metal.log` confirmed `backboardd` binds:
+    `ycbcr fmt=500 640x360 plane=0 pix=34323076 off=64 row=640 coff=235584 cbpr=640 -> ok` (all 64-byte aligned -> `nv12_fast` active!).
+  - `WKWebView`: `425 frames / 299 dropped` (70.4% dropped). `RedwoodGPU`: **`887–1,034 by time`, `18.8–29.6 MB` flushed in `7.3–14.2 ms/submission`!**
+  - Home Screen (9 windows): `1,202 frames in 45,215 ms (26.6 fps, 37.62 ms/frame)`, `1-vsync 337 (28.0%)`, `by_time = 1,660`, `GPU mean = 17.82 ms (16.51–19.45 ms)`.
+- **`b80`** (**`shim/out/spes-ios-graphics-all72.img` = kernel `0197` `trust-surface-seed`**, `b79` root, `shots-all72-b80.png` crisp RGB on both players, `stale 0` everywhere):
+  - **Cache flush storm ELIMINATED (6.3×–12.6× faster per submission!)**:
+    - Video window #7 (`4455`): `by time` **`887 -> 0`**, **`29,587 -> 2,932 KB/sub`**, **`14,225 -> 1,128 us/sub` (12.6× faster!)**; `SWEET FB: pace` **`77 -> 86 frames/5 s`**.
+    - Video window #8 (`4794`): `by time` **`918 -> 0`**, **`21,668 -> 2,319 KB/sub`**, **`9,736 -> 1,019 us/sub` (9.6× faster!)**; `SWEET FB: pace` **`99 -> 101 frames/5 s`**.
+    - Switcher window #9 (`5220`): `by time` **`1,034 -> 0`**, **`18,758 -> 3,200 KB/sub`**, **`7,253 -> 1,144 us/sub` (6.3× faster!)**; `SWEET FB: pace` **`130 -> 139 frames/5 s`**.
+    - Home Screen (8 windows): `by time` **`1,660 -> 240` (~86% reduction)**, flush time **`125–256 us/sub`** (down from `232–318 us/sub`); `1,069 frames in 40,136 ms (26.6 fps, 37.55 ms/frame)`, `1-vsync 299 (28.0%)`, `GPU mean = 17.72 ms (16.84–18.63 ms)` (100% GPU-bound).
+  - `WKWebView`: `421 frames / 248 dropped` (58.9% dropped, down from 70.4% in `b79`).
+- **CRITICAL MYSTERY across `b75`–`b80` (video `32–33 ms/frame`)**:
+  - Comparing `b77#9` (`AVPlayer` only, `0` disp): **`3.29 ms/frame`, `0.0M` `fs-alu16`, `0.0M` `uche-read-sp`, `1.20B` `fs-alu`**.
+  - Comparing `b75#9..b80#8` (`AVPlayer` + `WKWebView`): **per-submission** numbers are CONSTANT regardless of `disp/sub`:
+    - `b75#9`: `74 subs, 34 disp (0.46/sub)` -> **`sp=36.1M, falu=202.6M, fa16=19.3M, ursp=52.7k/sub`, `57/63 > 4 ms`, `31.84 ms`**
+    - `b76#9`: `90 subs, 47 disp (0.52/sub)` -> **`sp=32.2M, falu=182.7M, fa16=18.0M, ursp=50.0k/sub`, `28.98 ms`**
+    - `b78#9`: `102 subs, 69 disp (0.68/sub)` -> **`sp=31.9M, falu=178.1M, fa16=17.4M, ursp=51.0k/sub`, `33.81 ms`**
+    - `b79#9`: `103 subs, 79 disp (0.77/sub)` -> **`sp=35.9M, falu=200.0M, fa16=19.5M, ursp=57.3k/sub`, `32.75 ms`**
+    - `b80#8`: `105 subs, 72 disp (0.69/sub)` -> **`sp=35.8M, falu=200.3M, fa16=19.6M, ursp=55.2k/sub`, `60/62 > 4 ms`, `32.97 ms`**
+    - Even `b79#10` (`switcher`, `153 subs`, **`47 disp, 21,752 groups = 6× 640x360 + 41 tiny`**!) had `ursp=3.5M`, `fa16=1.60B`, `falu=18.2B`.
+  - In `b75#9`, `57/63` (`90%`) submissions took `> 4 ms` while only `34/74` (`46%`) contained a `CP_EXEC_CS` dispatch!
+
+# Previous handoff, 2027-01-01 (13:45)
 
 Phone: root **b74-ycbcr-8bit-seed** (rollback: `tools/spes-root-sync.py rollback research/spes-b74-ycbcr-8bit-seed --write`), in OrangeFox
 recovery (`ro.product.device` == `spes`), running `shim/out/spes-ios-graphics-all71.img` (kernel `0196`, `spesubwc=1`, `spesauto=140`).
