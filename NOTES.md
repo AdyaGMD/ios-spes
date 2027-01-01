@@ -134,9 +134,16 @@ Observed (2027-01-01 speed runs `b93`–`b111`, logs in `research/loop/` and pee
   - **`rp5 dr65 kpx5860`: `14.19 → 13.44 ms` (`12.4 ms` GPU in `TR block 1` — `4.3 ms` headroom below `16.67 ms`!)**
   - **`rp12 dr116 kpx8665`: `22.58 → 21.96 ms` (`min 19.08 ms`)**; `rp6 dr73 kpx5416`: `22.80 → 22.38 ms`; Home 5 s peak **`168 f/5 s` (`67` `1v`, `+12%` fps / `+31%` `1v` vs `b123`)**.
   - **`rb/f = 17.98 M`, `sp/f = 17.53 M` (`97.5%` pure 3D shaders at `4.70 ops/sp-cycle`!)** — remaining Home/Library gap on `rp6`/`rp12` is purely 3D ALU (`80–83 M ops/f` avg, `~95–105 M` on `rp6`/`rp12`).
+- **`b124b-home-snap10`** (`all78-snap10.img` = `kernel 0201`, `spessnap_ms=10`, same `b124` Home/Library root, `shots-all78-b124b-home-snap10.png` crisp):
+  - `135–146 f/5 s` (`30–47` `1v`, `polls busy 269–312`, `2d-px 0.79–0.96 M/f`, `2d-alive 0.47–0.80 M/f`) — raises the `1v` floor (`20 → 30–47`) while slightly capping peak (`168 → 146`) because `rp12` exceeds `16.67 ms`.
+- **`b125-gd-c1m0-snap10`** (**MILESTONE: FIRST PERFECT `301/301` = `60.0 FPS` GD WINDOWS, TWICE!!**; `all78-snap10.img` = `kernel 0201`, `spessnap_ms=10`, `frontend/0018+0019` + `GeometryJump` `FD_MESA_DEBUG=gmem`, `shots-all78-b125-gd-c1m0-snap10.png` crisp with blue wave trail):
+  - **8 consecutive 5 s windows at `293–301 f/5 s` (`58.6–60.0 fps`!)**: **`301` (`301` `1v`, `0` `2v`, `0` `3v`, `0` `4v`!), `298` (`297` `1v`), `296` (`294` `1v`), `301` (`301` `1v`, `0` `2v`, `0` `3v`, `0` `4v`!), `293` (`288` `1v`), `296` (`294` `1v`), `296` (`293` `1v`), `297` (`295` `1v`)**; `polls busy 876–944`, `drawn while shown 1–20`.
+  - **`TR block 1`: `34 f in 33 v` (`0` skips!)**: `f-v: 0.0..0.1 ms`, **`n-v p50 = 2.4 ms`, `e-v p50 = 4.0 ms`, `g-v p50 = 8.8 ms` (`7.9 ms` spare headroom before `v_next`!)**, `GD` submits cleanly at `v + 9.8..11.2 ms` right after `BB` with zero overlap!
+  - **EXACT root cause of intermittent `fills held = 0` (`b100`, `b106`, `b109b`, `b121`, `b125`) solved 100%**: `b125` logged **`a2z = 0`, `h0 = 0`, `noinst = 0`, `nobox = 860 (+0)`, `fills held = 399 (+0)`** yet ran `3d-px = 3,798 M` (`GPU 4.87 ms`, `sp-stall-rb 1,497 M`). Because `spesWall:` pushes GD's `PBGRAXm_A2Xhf` (draw 0) into `_held` when it matches `_wallGoal[0]`, then draw 1 (`PBGRAXm_TimgA2Xhf_Ixrg`) misses `_wallGoal[1]` and calls **`spesWallBreak`**, which calls `spesIssue` directly — **bypassing `spesHold` completely!**
 - **Next**:
-  1. Re-enable `GeometryJump` (`b125-gd-c1m0-snap10` on `all78-snap10.img` with `frontend/0018+0019`) so `a2z`/`h0` catch the intermittent `fills held = 0` drop (`b106`/`b109b`/`b121`) if it recurs, and push GD from `268 → 300 f/5 s` (tighten `0201` `spessnap_ms` / reduce `3v` stalls when `g` slips past `v`).
-  2. Home/Library: `rp5` (`13.44 ms`, `12.4 ms` GPU) and App Switcher `rp1 dr8` (`15.68 ms`, `293–296 f/5 s`) are already `<16.67 ms`; `rp6`/`rp12` (`21.96–22.38 ms`) are `97.5%` shader ALU.
+  1. Fix `spesWallBreak` (`frontend/0020-spes-wallbreak-hold.patch`) so held draws pass through `spesHold` (eliminating the `~25–33%` boot regression from `3.64 → 4.87 ms` GPU!).
+  2. Re-test GD (`b126-gd-wallfix-snap10`) to confirm **locked `300/300` (`60.0 fps`) with `fills held` active (`3.64 ms` GPU -> `~9 ms` headroom!)**.
+  3. On Home/Library: `rp5` (`13.44 ms`, `12.4 ms` GPU) and App Switcher `rp1 dr8` (`15.68 ms`, `293–296 f/5 s`) are already `<16.67 ms`; `rp6`/`rp12` (`21.96–22.38 ms`) are `97.5%` shader ALU.
 
 # Previous handoff, 2027-01-01 (16:45)
 
