@@ -1,0 +1,266 @@
+A frame is shown when its own work is done, and the next one is drawn meanwhile; 400 display events in the log, twice a boot
+
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 0f94b23..4d27e37 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -225,6 +225,7 @@ struct redwood_worked {
+ #define GPU_ASK_AGAIN_US        200             /* while waiting for the core: how long between two looks at how far it is */
+ #define GPU_PUSH_AGAIN_MS       50              /* a surface whose seed has not moved is pushed out of the cache again this long after the last */
+ 
++extern "C" void sweet_fb_trace(char kind, uint32_t value);     /* SweetFramebuffer.cpp, 0195 */
+ static IOLock * gGPULock;                       /* around everything that is the GPU's (redwood_gpu_...) */
+ static bool gGPUReported;
+ static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
+@@ -290,6 +291,20 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
+ 	return false;
+ }
+ 
++/* 0195: whether the GPU is done with submission `fence`; 0 is none. */
++bool
++SweetFenceDone(uint32_t fence, uint64_t milliseconds)
++{
++	bool done = true;
++
++	if (fence != 0 && gGPULock != NULL) {
++		IOLockLock(gGPULock);
++		done = !redwood_gpu_ready() || gpuWait(fence, milliseconds);
++		IOLockUnlock(gGPULock);
++	}
++	return done;
++}
++
+ /* Whether the GPU is done with the surface's pixels (MiniIOSurfaceDrawn in HackiOS). */
+ bool
+ SweetSurfaceDrawn(SweetSurface * surface, uint64_t milliseconds)
+@@ -1328,6 +1343,7 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 			request->fence = redwood_gpu_submit(addresses, words, count);
+ 		}
+ 	}
++	sweet_fb_trace('s', request->fence);
+ 	if (gpu_log && request->fence != 0) {
+ 		/* "tl: Q FENCE at US: N buffers, B of 4 MB or more, W words of commands": what was given (tl: q: what it took) */
+ 		uint32_t big = 0, all_words = 0;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 3f8ddca..71356a8 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -36,6 +36,59 @@
+  */
+ #include "SweetSurface.h"
+ 
++/*
++ * 0195: what happened when, for 400 events at a time (twice a boot: among swipes and in a game), in tenths of a
++ * millisecond from the first: v vsync, n SwapBegin, b/d SwapWait answered busy/done, e SwapEnd, g the GPU is done with the
++ * swap, f the pipe was pointed at it, s a submission (each with the process).
++ */
++#define SWEET_TRACE     400
++static struct { uint64_t at; uint32_t value; int pid; char kind; } sweet_trace[SWEET_TRACE];
++static volatile uint32_t sweet_trace_at = SWEET_TRACE;
++static bool sweet_trace_armed;
++bool SweetFenceDone(uint32_t fence, uint64_t milliseconds);     /* RedwoodGPU.cpp */
++extern "C" int proc_selfpid(void);
++
++extern "C" void
++sweet_fb_trace(char kind, uint32_t value)
++{
++	if (!sweet_trace_armed) {
++		return;
++	}
++	uint32_t i = OSAddAtomic(1, (volatile SInt32 *)&sweet_trace_at);
++	if (i < SWEET_TRACE) {
++		sweet_trace[i].at = mach_absolute_time();
++		sweet_trace[i].value = value;
++		sweet_trace[i].pid = kind == 'v' || kind == 'g' || kind == 'f' ? 0 : proc_selfpid();
++		sweet_trace[i].kind = kind;
++	}
++}
++
++static void
++sweet_fb_trace_arm(void)
++{
++	sweet_trace_at = 0;
++	sweet_trace_armed = true;
++}
++
++static void
++sweet_fb_trace_print(void)
++{
++	if (!sweet_trace_armed || sweet_trace_at < SWEET_TRACE + 8) {
++		return;
++	}
++	sweet_trace_armed = false;
++	for (uint32_t i = 0; i < SWEET_TRACE; i += 8) {
++		char line[256];
++		size_t n = 0;
++		for (uint32_t k = i; k < i + 8 && k < SWEET_TRACE && n < sizeof(line); k++) {
++			uint64_t ns;
++			absolutetime_to_nanoseconds(sweet_trace[k].at - sweet_trace[0].at, &ns);
++			n += scnprintf(line + n, sizeof(line) - n, " %c%u/%d@%llu", sweet_trace[k].kind, sweet_trace[k].value, sweet_trace[k].pid, ns / 100000);
++		}
++		IOLog("SWEET TR:%s\n", line);
++	}
++}
++
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ /* RedwoodGPU.cpp and spes_gpu_backend.h, for the log a wait that came to nothing leaves. */
+ extern "C" uint32_t redwood_gpu_last(void);
+@@ -211,13 +264,17 @@ public:
+ 	uint64_t      fFlipCount;     /* 0179: the vsync count when the last flip was asked for (it happens at the next) */
+ 	uint32_t      fOffWaits, fOffLate;
+ 	/* 0194: an honest answer to SwapWait's polls, and how evenly frames reach the panel */
+-	bool          fPoll;
++	bool          fPoll, fPollLate;       /* late: the last answer was "done" only because 100 ms had passed */
+ 	uint32_t      fFlipSwap;      /* the swap of the last flip */
+ 	uint64_t      fPendingAbs;    /* when the queued swap came */
+ 	uint32_t      fPollBusy, fPollDone, fPollStale;
+ 	uint32_t      fPace[5];       /* frames that came 1, 2, 3, 4 and more vsyncs after the one before */
+ 	uint64_t      fPaceFrom;
+ 	bool          swapPending(uint32_t id);
++	/* 0195: the last submission of each layer when its swap came, and frames drawn into a buffer still shown */
++	uint32_t      fPendingFence[SWEET_FB_LAYERS];
++	uint32_t      fOverlap;
++	uint64_t      fDrawAbs, fOffAbs;        /* the first submission since the last swap; when fScanned[1] left the panel */
+ 	void          pace(uint64_t before);
+ 	uint64_t      fOffTime;
+ 	bool          composeLayers(const uint8_t *rec, SweetSurface **surfaces);
+@@ -736,6 +793,10 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	AppleCLCD *fb = (AppleCLCD *)owner;
+ 	uint64_t now = mach_absolute_time();
+ 	uint64_t count = ++fb->fVsyncCount;
++	sweet_fb_trace('v', (uint32_t)count);
++	if (count == fb->fFlipCount + 1) {
++		fb->fOffAbs = now;
++	}
+ 	uint64_t values[6] = {
+ 		(uint32_t)count, (uint32_t)(count >> 32),
+ 		(uint32_t)now, (uint32_t)(now >> 32),
+@@ -989,7 +1050,23 @@ AppleCLCD::swap(const uint8_t *rec)
+ 		}
+ 	}
+ 	AbsoluteTime deadline;
++	uint32_t fence[SWEET_FB_LAYERS] = { 0 };
++	uint32_t mask = get32(rec, 0x104);
++
+ 	clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
++	sweet_fb_trace('e', get32(rec, 0x50));
++	for (unsigned i = 0; i < SWEET_FB_LAYERS; i++) {
++		SweetSurface *s = (mask & (1u << i)) ? sweet_surface_copy(get32(rec, 0x54 + 4 * i)) : NULL;
++		if (s != NULL) {
++			fence[i] = s->drawn;
++			/* A new frame in a buffer that was on the panel after the swap before: seen while it was drawn. */
++			if (s->scanoutPhys != 0 && fDrawAbs != 0 && (s == fScanned[0] || (s == fScanned[1] && (fVsyncCount <= fFlipCount || fOffAbs > fDrawAbs)))) {
++				fOverlap++;
++			}
++			s->release();
++		}
++	}
++	fDrawAbs = 0;
+ 	IOLockLock(fLock);
+ 	while (fDirty && !fPowerOff) {
+ 		if (IOLockSleepDeadline(fLock, &fDirty, deadline, THREAD_UNINT) == THREAD_TIMED_OUT && fDirty) {
+@@ -1002,6 +1079,7 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	for (unsigned i = 0; i < SWEET_FB_LAYERS; i++) {
+ 		fPendingSurfaces[i] = sweet_surface_copy(get32(rec, 0x54 + 4 * i));
++		fPendingFence[i] = fence[i];
+ 	}
+ 	fSwapID = get32(rec, 0x50);
+ 	fPendingAbs = mach_absolute_time();
+@@ -1054,6 +1132,7 @@ AppleCLCD::presenter()
+ 			IOLockWakeup(fLock, &fFlipCount, false);
+ 		}
+ 		IOLockUnlock(fLock);
++		sweet_fb_trace_print();
+ 	}
+ }
+ 
+@@ -1073,6 +1152,16 @@ AppleCLCD::waitOffPanel(SweetSurface *s, uint32_t milliseconds)
+ 	bool waited = false, late = false;
+ 
+ 	clock_interval_to_deadline(milliseconds, kMillisecondScale, &deadline);
++	/*
++	 * 0195: with honest polls CoreAnimation's own ring keeps it off a shown buffer, and here every submission names all of
++	 * them, whichever it draws into: waiting kept the next frame back until the one before it was on the panel.
++	 */
++	if (fDrawAbs == 0) {
++		fDrawAbs = mach_absolute_time();
++	}
++	if (fPoll && !fPollLate) {
++		return;
++	}
+ 	IOLockLock(fLock);
+ 	for (;;) {
+ 		bool queued = fDirty;
+@@ -1121,9 +1210,11 @@ AppleCLCD::swapPending(uint32_t id)
+ 			absolutetime_to_nanoseconds(mach_absolute_time() - fPendingAbs, &ns);
+ 			pending = ns < 100 * NSEC_PER_MSEC;
+ 			fPollStale += !pending;
++			fPollLate = !pending;
+ 		} else if (id == fFlipSwap && fVsyncCount <= fFlipCount) {
+ 			pending = true;         /* written, taken at the next vsync */
+ 		}
++		sweet_fb_trace(pending ? 'b' : 'd', id);
+ 		if (pending) {
+ 			fPollBusy++;
+ 		} else {
+@@ -1149,13 +1240,17 @@ AppleCLCD::pace(uint64_t before)
+ 	}
+ 	uint32_t n = fPace[0] + fPace[1] + fPace[2] + fPace[3] + fPace[4];
+ 	if (fPaceFrom != 0 && n >= 20) {
+-		IOLog("SWEET FB: pace: %u frames in %llu ms; after 1 vsync %u, 2 %u, 3 %u, 4 %u, more %u; polls busy %u done %u stale %u; %u waits for a buffer, %llu us each\n",
+-		    n, ns / 1000000, fPace[0], fPace[1], fPace[2], fPace[3], fPace[4], fPollBusy, fPollDone, fPollStale,
++		IOLog("SWEET FB: pace: %u frames in %llu ms; after 1 vsync %u, 2 %u, 3 %u, 4 %u, more %u; polls busy %u done %u stale %u; %u drawn while shown; %u waits for a buffer, %llu us each\n",
++		    n, ns / 1000000, fPace[0], fPace[1], fPace[2], fPace[3], fPace[4], fPollBusy, fPollDone, fPollStale, fOverlap,
+ 		    fOffWaits, fOffWaits ? fOffTime / 1000 / fOffWaits : 0);
+ 	}
+ 	bzero(fPace, sizeof(fPace));
+-	fPollBusy = fPollDone = fPollStale = 0;
++	fPollBusy = fPollDone = fPollStale = fOverlap = 0;
+ 	fPaceFrom = now;
++	static uint32_t windows;
++	if (++windows == 4 || windows == 9) {
++		sweet_fb_trace_arm();
++	}
+ }
+ 
+ /* [compose] One panel row of a frame made of several layers (tested on the host by
+@@ -1265,7 +1360,12 @@ AppleCLCD::present(const uint8_t *rec, SweetSurface **surfaces)
+ 		if (s == NULL) {
+ 			continue;
+ 		}
+-		if (s != fSurface && !SweetSurfaceDrawn(s, 500)) {
++		/*
++		 * 0195: what was submitted up to the swap, not what has been since: Turnip names every buffer of the program
++		 * in every submission, so the surface's own mark moves on with the next frame, and a frame was shown only
++		 * once the one after it was drawn.
++		 */
++		if (s != fSurface && !(fPoll ? SweetFenceDone(fPendingFence[layer], 500) : SweetSurfaceDrawn(s, 500))) {
+ 			uint32_t rptr = 0, tail = 0;
+ 
+ 			redwood_gpu_ring(&rptr, &tail);
+@@ -1277,6 +1377,7 @@ AppleCLCD::present(const uint8_t *rec, SweetSurface **surfaces)
+ 	if (!ready) {
+ 		return false;
+ 	}
++	sweet_fb_trace('g', get32(rec, 0x50));
+ 	/* Serialize panel writes with power-off fading, never with the GPU wait. */
+ 	IOLockLock(fLock);
+ 	if (fEager) {
+@@ -1691,6 +1792,8 @@ AppleCLCD::scanFrom(uint64_t pa, uint32_t stride, SweetSurface *s)
+ 	if (s != NULL) {
+ 		pace(fFlipCount);
+ 		fFlipSwap = get32(fPending, 0x50);
++		fPollLate = false;
++		sweet_fb_trace('f', fFlipSwap);
+ 	}
+ 	fFlipCount = fVsyncCount;
+ 	if (s != NULL) {
+@@ -2012,6 +2115,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	case kSweetFBSwapBegin:
+ 		IOLockLock(fFB->fLock);
+ 		out[0] = ++fFB->fSwapID;
++		sweet_fb_trace('n', (uint32_t)out[0]);
+ 		IOLockUnlock(fFB->fLock);
+ 		outCount = 1;
+ 		break;
