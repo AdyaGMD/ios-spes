@@ -2,12 +2,13 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
 
 --- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
 +++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
-@@ -161,7 +161,12 @@
+@@ -161,7 +161,13 @@
  @property(nonatomic,strong) id<MTLTexture> parent;
  @property(nonatomic,strong) id<MTLHeap> parentHeap;
  @property(nonatomic) NSUInteger heapOffset;
 +@property(nonatomic,strong) id spesTwin;   // spes: see spesTwinFor
 +@property(nonatomic) uint64_t spesSince;
++@property(nonatomic) uint32_t spesVersion;   // writes through Metal so far
 +@property(nonatomic) bool spesImage;       // a picture over a buffer or the caller's memory, only ever sampled
 +@property(nonatomic) int spesState;
  @end
@@ -15,7 +16,7 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
  @implementation NBBuffer
  - (void)dealloc {
   if(_deallocator)noteNoCopyDealloc(self);   // NegroniMetal (flame/0006)
-@@ -198,6 +203,10 @@
+@@ -198,6 +204,10 @@
  static void (*gSurfaceHook)(const void *base,uint64_t bytes,uint32_t surface);
  extern "C" void native_bridge_metal_set_surface_hook(void (*hook)(const void *,uint64_t,uint32_t)) {gSurfaceHook=hook;}
  static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
@@ -26,7 +27,7 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
   struct Key {uint64_t identity,address,bytes;};
   const Key value={IOSurfaceGetID(surface),(uintptr_t)base,bytes};
   NSValue *key=value.identity?[NSValue valueWithBytes:&value objCType:@encode(Key)]:nil;
-@@ -297,6 +306,7 @@
+@@ -297,6 +307,7 @@
  - (id<MTLResource>)rootResource {return _parent?[(NBTexture *)_parent rootResource]:(id<MTLResource>)self;}
  - (MTLResourceID)gpuResourceID {MTLResourceID r;r._impl=(uint64_t)(uintptr_t)self;return r;}
  - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
@@ -34,7 +35,7 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
   const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
   const uint64_t length=(r.size.depth>1?image*(r.size.depth-1):0)+row*r.size.height;
   if(!nmb_texture_replace(_handle,region,level,slice,bytes,row,image,length))NBLOG(@"native-metal: replaceRegion refused: %@",lastError());
-@@ -339,7 +349,13 @@
+@@ -339,7 +350,13 @@
   // metal2vulkan is told by a row length no surface has (m2v/0004); the texture still reports the surface's own.
   const bool packed=surface && d.width==1125 && d.height==2436 && row==4608 && buffer.surfaceOwner && IOSurfaceGetAllocSize(buffer.surfaceOwner)==12320768;
   NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
@@ -49,7 +50,7 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
   if(surface && d.width==1125 && d.height==2436) {   // spes: is the kernel's mark of a compressed screen (0190) seen here?
    static std::atomic<unsigned> told{0};
    if(told++<12)NBLOG(@"native-metal: screen-sized surface rows %lu%s usage %lu: %s",(unsigned long)row,packed?" compressed":"",(unsigned long)d.usage,handle?"made":"refused");
-@@ -350,14 +366,18 @@
+@@ -350,14 +367,18 @@
  }
  @implementation NBBuffer (Textures)
  - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row {
@@ -70,7 +71,16 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
  }
  @end
  
-@@ -655,7 +675,75 @@
+@@ -624,7 +645,7 @@
+ }
+ @interface NBEncoder : NBObject {
+ @public
+- std::string spesDraws,spesPipe,spesTex[4];
++ std::string spesDraws,spesPipe,spesTex[4],spesInput;
+  unsigned spesCount;
+ }
+ @property(nonatomic) NmbEncoder *handle;
+@@ -655,7 +676,76 @@
     buffer.wrapped,(unsigned long)nmb_buffer_length(buffer.handle),commandBuffer.label);
    return;
   }
@@ -88,7 +98,7 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
 +static bool spesTwinsOn() {
 + static const bool on=[]{const char *v=getenv("SPES_TWINS");return !(v && *v=='0') && !strcmp(getprogname(),"backboardd");}();
 + return on;
- }
++}
 +@interface SpesTwin : NSObject
 +@property(nonatomic,strong) id<MTLTexture> texture;
 +@property(nonatomic) int64_t bytes;
@@ -97,9 +107,10 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
 +- (void)dealloc {gSpesTwinBytes-=_bytes;}
 +@end
 +static void spesTwinDrop(NBTexture *t) {
++ t.spesVersion++;
 + if(!t.spesImage)return;
 + std::lock_guard<std::mutex> lock(gSpesTwinLock);t.spesTwin=nil;t.spesSince=0;t.spesState=3;   // one that is written to is not tried again
-+}
+ }
 +// The texture to sample instead, or nil.
 +static NBTexture *spesTwinFor(NBTexture *t) {
 + if(!spesTwinsOn())return nil;
@@ -146,7 +157,25 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
  @implementation NBEncoder
  - (void)dealloc {if(_handle)nmb_encoder_discard(_handle);}
  - (bool)check:(bool)ok what:(const char *)what {
-@@ -696,6 +784,10 @@
+@@ -666,7 +756,7 @@
+  if(!spesDrawsFile())return;
+  spesCount++;spesDraws+=" ";spesDraws+=std::to_string(vertices);spesDraws+="v "+spesPipe;
+  for(const std::string &t:spesTex)spesDraws+=t;
+- spesDraws+="\n";
++ spesDraws+=spesInput;spesDraws+="\n";
+ }
+ - (void)spesFlush {}
+ - (void)endEncoding {
+@@ -674,7 +764,7 @@
+  if(spesCount && spesDrawsFile()) {
+   static std::mutex lock;static std::unordered_map<size_t,bool> seen;static uint64_t passes;
+   std::lock_guard<std::mutex> hold(lock);passes++;
+-  if(seen.size()<900 && seen.emplace(std::hash<std::string>{}(spesDraws),true).second) {
++  if(seen.size()<7000 && seen.emplace(std::hash<std::string>{}(spesDraws),true).second) {
+    fprintf(spesDrawsFile(),"ENC %llu t=%llu draws %u %s",(unsigned long long)passes,(unsigned long long)(nowUs()/1000),spesCount,spesDraws.c_str());
+    fflush(spesDrawsFile());
+   }
+@@ -696,6 +786,10 @@
  - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
   if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
   if(texture)[_commandBuffer.resourceOwners addObject:texture];
@@ -157,7 +186,329 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
   if(texture && [(NBTexture *)texture surface])[_commandBuffer.surfaces addObject:texture];
   if(texture && (texture.usage&MTLTextureUsageShaderWrite))[_commandBuffer wroteTexture:texture];   // NegroniMetal: may be written
   [self check:nmb_encoder_set_texture(_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"];
-@@ -1124,6 +1216,7 @@
+@@ -791,7 +885,36 @@
+ };
+ static std::atomic<uint64_t> gSpesHeld{0},gSpesHidden{0};
+ extern "C" void native_bridge_metal_spes_fills(uint64_t out[2]) {out[0]=gSpesHeld;out[1]=gSpesHidden;}
++/*
++ * spes: the finished wallpaper. Every full frame of a swipe starts with the same ~15 draws: the wallpaper's layers, blended over each other,
++ * 5 to 6 screens of pixels with the same vertices, pictures and clip each time. A frame's first draws are held back while they are the ones
++ * remembered; when all have come, the picture they make, drawn once into a texture, is drawn in their place. Anything else has the held
++ * draws issued first, each with its own state, as if nothing had been held. What to remember is learnt: the opening that three full frames
++ * in a row share, up to its last big draw. Only plain picture draws from textures that are no IOSurface (apps draw into those unseen).
++ * SPES_WALL=0 turns it off.
++ */
++struct SpesBound {NBBuffer *__strong buffer;NSUInteger offset;std::string bytes;};
++struct SpesState {
++ NBRenderPipeline *__strong pipeline;SpesBound vertex[8],fragment[8];NBTexture *__strong texture[8];id __strong sampler[8];
++ MTLScissorRect scissor;MTLViewport viewport;bool scissorSet,viewportSet;
++};
++struct SpesWallDraw {SpesDraw draw;SpesState state;};
++static struct {
++ std::mutex lock;
++ std::vector<uint64_t> last,want,keys;size_t length;int streak,state;     // state 0: none, 1: being drawn, 2: there
++ std::vector<SpesWallDraw> held;                                       // keeps what the keys' addresses name alive
++ id<MTLTexture> __strong picture;id<MTLBuffer> __strong quad;uint64_t used,broken,made;
++} gWall;
++static bool spesWallOn() {
++ static const bool on=[]{const char *v=getenv("SPES_WALL");return !(v && *v=='0') && !strcmp(getprogname(),"backboardd");}();
++ return on;
++}
+ @interface NBRenderEncoder : NBEncoder {
++ @public
++ int _wall;                                   // 0: no, 1: the pass's first draws are looked at
++ bool _wallHolding;
++ @private
++ std::vector<SpesWallDraw> _held;std::vector<uint64_t> _wallKeys,_wallGoal;size_t _wallBig;SpesState _now;
+  BOOL _skipDraws;   // NegroniMetal: the last pipeline setting was refused, so the runtime still holds the one before
+  std::vector<SpesFill> _fills;
+  NBRenderPipeline *_pipeline;
+@@ -802,6 +925,195 @@
+ - (void)spesFlush;
+ @end
+ @implementation NBRenderEncoder
++// What is bound, as long as the pass's first draws are looked at.
++- (void)buffer:(id<MTLBuffer>)b offset:(NSUInteger)o index:(NSUInteger)i stage:(uint32_t)stage {
++ if(_wall && i<8 && stage){SpesBound &at=stage==1?_now.vertex[i]:_now.fragment[i];at.buffer=[(id)b isKindOfClass:[NBBuffer class]]?(NBBuffer *)b:nil;at.offset=o;at.bytes.clear();}
++ [super buffer:b offset:o index:i stage:stage];
++}
++- (void)offset:(NSUInteger)o index:(NSUInteger)i stage:(uint32_t)stage {
++ if(_wall && i<8 && stage)(stage==1?_now.vertex[i]:_now.fragment[i]).offset=o;
++ [super offset:o index:i stage:stage];
++}
++- (void)bytes:(const void *)p length:(NSUInteger)n index:(NSUInteger)i stage:(uint32_t)stage {
++ if(_wall && i<8 && stage && p){SpesBound &at=stage==1?_now.vertex[i]:_now.fragment[i];at.buffer=nil;at.offset=0;at.bytes.assign((const char *)p,n);}
++ [super bytes:p length:n index:i stage:stage];
++}
++- (void)texture:(id<MTLTexture>)t index:(NSUInteger)i stage:(uint32_t)stage {
++ if(_wall && i<8 && stage==2)_now.texture[i]=[(id)t isKindOfClass:[NBTexture class]]?(NBTexture *)t:nil;
++ [super texture:t index:i stage:stage];
++}
++- (void)sampler:(id<MTLSamplerState>)t index:(NSUInteger)i stage:(uint32_t)stage {
++ if(_wall && i<8 && stage==2)_now.sampler[i]=(id)t;
++ [super sampler:t index:i stage:stage];
++}
++- (void)spesApply:(const SpesState &)st {
++ if(st.pipeline)nmb_render_set_pipeline(self.handle,st.pipeline.handle);
++ for(unsigned i=0;i<8;i++) {
++  for(uint32_t stage=1;stage<3;stage++) {
++   const SpesBound &b=stage==1?st.vertex[i]:st.fragment[i];
++   if(b.buffer)[super buffer:(id<MTLBuffer>)b.buffer offset:b.offset index:i stage:stage];
++   else if(!b.bytes.empty())[super bytes:b.bytes.data() length:b.bytes.size() index:i stage:stage];
++  }
++  if(st.texture[i])[super texture:(id<MTLTexture>)st.texture[i] index:i stage:2];
++  if(st.sampler[i])[super sampler:(id<MTLSamplerState>)st.sampler[i] index:i stage:2];
++ }
++ if(st.viewportSet){const MTLViewport &v=st.viewport;const double x[6]={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};nmb_render_set_viewport(self.handle,x);}
++ if(st.scissorSet){const uint64_t x[4]={st.scissor.x,st.scissor.y,st.scissor.width,st.scissor.height};nmb_render_set_scissor(self.handle,x);}
++}
++// The held draws are issued after all.
++- (void)spesWallBreak {
++ _wallHolding=false;
++ if(_held.empty())return;
++ std::vector<SpesWallDraw> held;held.swap(_held);
++ const std::string pipe=spesPipe;
++ for(const SpesWallDraw &h:held) {
++  if(spesDrawsFile())spesPipe=h.state.pipeline.spesName?h.state.pipeline.spesName.UTF8String:"?";
++  [self spesApply:h.state];
++  if(![self spesIssue:h.draw])noteSkipped([@"held draw: " stringByAppendingString:lastError()],true);
++ }
++ spesPipe=pipe;[self spesApply:_now];
++}
++// The vertices a draw uses, one after the other (48 bytes each), or nothing.
++static bool spesFetch(const SpesDraw &d,const SpesBound &b,std::vector<uint8_t> &out) {
++ if(!b.buffer || d.count>96 || (d.type!=MTLPrimitiveTypeTriangle && d.type!=MTLPrimitiveTypeTriangleStrip))return false;
++ const uint8_t *base=(const uint8_t *)nmb_buffer_contents(b.buffer.handle);const size_t size=nmb_buffer_length(b.buffer.handle),width=d.indexType==MTLIndexTypeUInt16?2:4;
++ const uint8_t *indices=d.indices?(const uint8_t *)nmb_buffer_contents(d.indices.handle):nullptr;
++ if(!base || (d.indices && (!indices || d.indexOffset+d.count*width>nmb_buffer_length(d.indices.handle))))return false;
++ out.resize(d.count*48);
++ for(size_t i=0;i<d.count;i++) {
++  int64_t v=(int64_t)(d.start+i);
++  if(indices){uint32_t index=0;memcpy(&index,indices+d.indexOffset+i*width,width);if(index==(width==2?0xffffu:0xffffffffu))return false;v=(int64_t)index+d.baseVertex;}
++  if(v<0 || b.offset+(uint64_t)v*48+48>size)return false;
++  memcpy(&out[i*48],base+b.offset+(size_t)v*48,48);
++ }
++ return true;
++}
++// A draw of the opening in one number (0: one that cannot be part of it), and how much of the screen it covers.
++- (uint64_t)spesKey:(const SpesDraw &)d covers:(float *)screens {
++ *screens=0;
++ const char *name=_now.pipeline.spesName.UTF8String;
++ if(!name || _skipDraws || !_now.scissorSet || !_now.viewportSet || strstr(name,"Idst") || strstr(name,"Tc4b") || strstr(name,"Ccl"))return 0;
++ const bool clear=strstr(name,"Tatc")!=nullptr,plain=!strstr(name,"_T");
++ uint64_t h=14695981039346656037ull;const auto add=[&h](const void *p,size_t n){const uint8_t *b=(const uint8_t *)p;for(size_t i=0;i<n;i++)h=(h^b[i])*1099511628211ull;};
++ const void *pipeline=(__bridge const void *)_now.pipeline;add(&pipeline,sizeof pipeline);add(&d.count,sizeof d.count);add(&d.type,sizeof d.type);
++ add(&_now.scissor,sizeof _now.scissor);add(&_now.viewport,sizeof _now.viewport);
++ if(!plain && !clear)for(unsigned i=0;i<8;i++)if(NBTexture *t=_now.texture[i]) {
++  if(t.surface)return 0;
++  const void *at=(__bridge const void *)t;const uint32_t version=t.spesVersion;add(&at,sizeof at);add(&version,sizeof version);
++ }
++ std::vector<uint8_t> v;
++ if(!spesFetch(d,_now.vertex[1],v))return 0;
++ const bool edges=strstr(name,"Isqr") || strstr(name,"Isup") || strstr(name,"Tcim") || strstr(name,"Tmua");
++ float x0=1e9f,y0=1e9f,x1=-1e9f,y1=-1e9f;
++ for(size_t i=0;i+48<=v.size();i+=48) {         // position, texture place, second place (edges, masks), colour; the rest is never set
++  add(&v[i],16);if(!plain)add(&v[i+16],edges?16:8);add(&v[i+32],8);
++  float q[2];memcpy(q,&v[i],8);x0=std::min(x0,q[0]);x1=std::max(x1,q[0]);y0=std::min(y0,q[1]);y1=std::max(y1,q[1]);
++ }
++ const MTLScissorRect &c=_now.scissor;
++ const float w=std::min(x1,(float)(c.x+c.width))-std::max(x0,(float)c.x),t=std::min(y1,(float)(c.y+c.height))-std::max(y0,(float)c.y);
++ if(w>0 && t>0)*screens=w*t/(1125.0f*2436.0f);
++ return h?h:1;
++}
++static id<MTLBuffer> spesCopied(const void *p,size_t n) {
++ return [(id<MTLDevice>)gDeviceObject newBufferWithBytes:p length:n options:MTLResourceStorageModeShared];
++}
++// Draws the held draws once more, into a texture of their own, from copies of everything CoreAnimation will write over.
++- (void)spesWallMake:(const std::vector<uint64_t> &)keys {
++ static id<MTLCommandQueue> queue;id<MTLDevice> device=(id<MTLDevice>)gDeviceObject;if(!queue)queue=[device newCommandQueue];
++ MTLTextureDescriptor *d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:1125 height:2436 mipmapped:NO];
++ d.usage=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget;d.storageMode=MTLStorageModePrivate;
++ id<MTLTexture> picture=[device newTextureWithDescriptor:d],second=[device newTextureWithDescriptor:d];
++ const SpesWallDraw *model=nullptr;
++ for(const SpesWallDraw &h:_held)if(h.state.pipeline.spesOpaque==2 && h.draw.count==6 && h.state.texture[3]){model=&h;break;}
++ std::vector<uint8_t> v;
++ if(!picture || !second || !model || !spesFetch(model->draw,model->state.vertex[1],v)){gWall.state=3;NBLOG(@"native-metal: wallpaper cannot be kept");return;}
++ std::vector<uint8_t> quad(6*48);const float corner[6][2]={{0,0},{1,0},{0,1},{1,0},{1,1},{0,1}};
++ for(unsigned i=0;i<6;i++) {
++  memcpy(&quad[i*48],&v[0],48);const float at[6]={corner[i][0]*1125,corner[i][1]*2436,0,1,corner[i][0],corner[i][1]};
++  memcpy(&quad[i*48],at,24);memset(&quad[i*48+24],0,8);
++ }
++ MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
++ for(unsigned i=0;i<2;i++){pass.colorAttachments[i].texture=i?second:picture;pass.colorAttachments[i].loadAction=MTLLoadActionClear;pass.colorAttachments[i].storeAction=i?MTLStoreActionDontCare:MTLStoreActionStore;}
++ id<MTLCommandBuffer> commands=[queue commandBuffer];id<MTLRenderCommandEncoder> e=[commands renderCommandEncoderWithDescriptor:pass];
++ if(!e){gWall.state=3;return;}
++ for(const SpesWallDraw &h:_held) {
++  [e setRenderPipelineState:(id<MTLRenderPipelineState>)h.state.pipeline];
++  for(unsigned i=0;i<8;i++)for(int stage=1;stage<3;stage++) {
++   const SpesBound &b=stage==1?h.state.vertex[i]:h.state.fragment[i];id<MTLBuffer> copy=nil;
++   if(stage==1 && i==1){if(spesFetch(h.draw,b,v))copy=spesCopied(v.data(),v.size());}
++   else if(b.buffer) {
++    const uint8_t *base=(const uint8_t *)nmb_buffer_contents(b.buffer.handle);const size_t size=nmb_buffer_length(b.buffer.handle);
++    if(base && b.offset<size)copy=spesCopied(base+b.offset,std::min<size_t>(4096,size-b.offset));
++   } else if(!b.bytes.empty())copy=spesCopied(b.bytes.data(),b.bytes.size());
++   if(copy){if(stage==1)[e setVertexBuffer:copy offset:0 atIndex:i];else [e setFragmentBuffer:copy offset:0 atIndex:i];}
++  }
++  for(unsigned i=0;i<8;i++) {
++   if(h.state.texture[i])[e setFragmentTexture:(id<MTLTexture>)h.state.texture[i] atIndex:i];
++   if(h.state.sampler[i])[e setFragmentSamplerState:(id<MTLSamplerState>)h.state.sampler[i] atIndex:i];
++  }
++  [e setViewport:h.state.viewport];[e setScissorRect:h.state.scissor];
++  [e drawPrimitives:h.draw.type vertexStart:0 vertexCount:h.draw.count];
++ }
++ [e endEncoding];
++ gWall.state=1;gWall.keys=keys;gWall.held=_held;gWall.picture=picture;gWall.quad=spesCopied(quad.data(),quad.size());gWall.made++;
++ const uint64_t made=gWall.made;const size_t count=_held.size();
++ [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
++  std::lock_guard<std::mutex> lock(gWall.lock);
++  if(gWall.made==made && gWall.state==1)gWall.state=done.status==MTLCommandBufferStatusCompleted?2:0;
++  if(made<=12)NBLOG(@"native-metal: wallpaper of %lu draws kept (%llu): %s",(unsigned long)count,(unsigned long long)made,done.status==MTLCommandBufferStatusCompleted?"ready":"failed");
++ }];
++ [commands commit];
++}
++// The opening of this pass is over: is it what the last ones had?
++- (void)spesWallLearn {
++ if(!_wall)return;
++ _wall=0;
++ if(_wallBig<6)return;
++ _wallKeys.resize(_wallBig);
++ std::lock_guard<std::mutex> lock(gWall.lock);
++ size_t same=0;while(same<_wallKeys.size() && same<gWall.last.size() && _wallKeys[same]==gWall.last[same])same++;
++ const bool whole=same==_wallKeys.size() && same==gWall.last.size();
++ gWall.streak=whole?gWall.streak+1:0;gWall.last=_wallKeys;
++ if(gWall.streak>=2 && gWall.state!=1 && gWall.state!=3 && !(gWall.state==2 && gWall.keys==_wallKeys))gWall.want=_wallKeys;
++}
++// Whether the draw is taken care of.
++- (bool)spesWall:(const SpesDraw &)d instances:(NSUInteger)instances {
++ if(!_wall)return false;
++ float screens=0;const uint64_t key=instances==1?[self spesKey:d covers:&screens]:0;
++ const size_t at=_wallKeys.size();
++ if(!key || at>=24){[self spesWallBreak];[self spesWallLearn];return false;}
++ _wallKeys.push_back(key);if(screens>=0.3f)_wallBig=at+1;
++ if(!_wallHolding)return false;
++ if(at>=_wallGoal.size() || _wallGoal[at]!=key){gWall.broken+=at?1:0;[self spesWallBreak];return false;}
++ _held.push_back(SpesWallDraw{d,_now});
++ if(at+1<_wallGoal.size())return true;
++ // all there
++ id<MTLTexture> picture=nil;id<MTLBuffer> quad=nil;
++ {
++  std::lock_guard<std::mutex> lock(gWall.lock);
++  if(gWall.state==2 && gWall.keys==_wallGoal){picture=gWall.picture;quad=gWall.quad;gWall.used++;}
++  else if(gWall.want==_wallGoal && gWall.state!=1){[self spesWallMake:_wallGoal];gWall.want.clear();}
++ }
++ const SpesWallDraw *model=nullptr;
++ if(picture)for(const SpesWallDraw &h:_held)if(h.state.pipeline.spesOpaque==2 && h.draw.count==6 && h.state.texture[3]){model=&h;break;}
++ if(!model){[self spesWallBreak];return true;}
++ SpesState st=model->state;st.texture[3]=(NBTexture *)picture;st.vertex[1].buffer=(NBBuffer *)quad;st.vertex[1].offset=0;
++ [self spesApply:st];
++ if(spesDrawsFile()){spesCount++;spesDraws+=" 6v KEPT wallpaper\n";}
++ const bool drawn=nmb_render_draw(self.handle,MTLPrimitiveTypeTriangle,0,6,1,0);
++ if(!drawn){[self spesWallBreak];return true;}
++ _held.clear();_wallHolding=false;[self spesApply:_now];
++ return true;
++}
++- (void)spesWallOpen {
++ _wall=1;
++ std::lock_guard<std::mutex> lock(gWall.lock);
++ if(!gWall.want.empty())_wallGoal=gWall.want;else if(gWall.state==2)_wallGoal=gWall.keys;
++ _wallHolding=!_wallGoal.empty();
++ static uint64_t passes=0;
++ if(++passes%3000==0)NBLOG(@"native-metal: wallpaper kept: used %llu, broken off %llu, made %llu, state %d",(unsigned long long)gWall.used,(unsigned long long)gWall.broken,(unsigned long long)gWall.made,gWall.state);
++}
++- (void)endEncoding {[self spesWallBreak];[self spesWallLearn];[super endEncoding];}
+ // NegroniMetal (Chlorophyll docs/FIXES.md "Black or grey wallpaper", MIT): one refused draw failed the whole command buffer, so the rest of
+ // the frame was never drawn. A refused (or nil) render pipeline and a refused draw are now skipped and logged once; the command buffer goes
+ // on. The runtime records nothing for a refused draw and keeps the previous state for a refused pipeline (metal2vulkan-runtime render.rs),
+@@ -813,7 +1125,7 @@
+  if(!nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle])) {
+   _skipDraws=YES;noteSkipped([@"setRenderPipelineState: " stringByAppendingString:lastError()],false);return;
+  }
+- _skipDraws=NO;_pipeline=(NBRenderPipeline *)state;
++ _skipDraws=NO;_pipeline=(NBRenderPipeline *)state;if(_wall)_now.pipeline=_pipeline;
+  if(spesDrawsFile()){NSString *name=[(NBRenderPipeline *)state spesName];spesPipe=name?name.UTF8String:"?";}
+ }
+ // The axis-aligned rectangle a draw of two triangles fills, in the vertices' own coordinates (float4 first in 48 bytes).
+@@ -887,6 +1199,31 @@
+  SpesFill f;f.draw=d;f.pipeline=_pipeline;f.vertices=_vertices;f.offset=_verticesOffset;memcpy(f.box,box,sizeof box);
+  _fills.push_back(f);gSpesHeld++;return true;
+ }
++// SPES_METAL_DRAWS: sums of what a draw is given (its vertices, the first bytes of its fragment inputs), its clip and the area it covers.
++- (void)spesSum:(const SpesDraw &)d {
++ spesInput.clear();
++ if(!spesDrawsFile())return;
++ const auto add=[](uint32_t h,const void *p,size_t n){const uint8_t *b=(const uint8_t *)p;for(size_t i=0;i<n;i++)h=(h^b[i])*16777619u;return h;};
++ uint32_t v=2166136261u,f=v;float x0=1e9f,y0=1e9f,x1=-1e9f,y1=-1e9f;
++ const uint8_t *base=_vertices?(const uint8_t *)nmb_buffer_contents(_vertices.handle):nullptr;const size_t size=base?nmb_buffer_length(_vertices.handle):0;
++ const uint8_t *indices=d.indices?(const uint8_t *)nmb_buffer_contents(d.indices.handle):nullptr;const size_t width=d.indexType==MTLIndexTypeUInt16?2:4;
++ for(NSUInteger i=0;base && i<d.count && i<384;i++) {
++  int64_t k=(int64_t)(d.start+i);
++  if(d.indices) {
++   if(!indices || d.indexOffset+(i+1)*width>nmb_buffer_length(d.indices.handle))break;
++   uint32_t index=0;memcpy(&index,indices+d.indexOffset+i*width,width);k=(int64_t)index+d.baseVertex;
++  }
++  if(k<0 || _verticesOffset+(uint64_t)k*48+48>size)break;
++  const uint8_t *at=base+_verticesOffset+(size_t)k*48;v=add(v,at,48);
++  float q[2];memcpy(q,at,8);x0=std::min(x0,q[0]);x1=std::max(x1,q[0]);y0=std::min(y0,q[1]);y1=std::max(y1,q[1]);
++ }
++ char text[200];std::string parts;
++ for(unsigned i=0;i<8;i++)if(!_fragmentBytes[i].empty()){snprintf(text,sizeof text,",%u:%08x",i,add(f,_fragmentBytes[i].data(),_fragmentBytes[i].size()));parts+=text;}
++ for(unsigned i=0;i<8;i++)if(!_vertexBytes[i].empty()){snprintf(text,sizeof text,",v%u:%08x",i,add(f,_vertexBytes[i].data(),_vertexBytes[i].size()));parts+=text;}
++ snprintf(text,sizeof text," V%08x box %.0f,%.0f,%.0f,%.0f clip %lu,%lu,%lux%lu F",v,x0,y0,x1,y1,_scissorSet?(unsigned long)_scissor.x:0,
++  _scissorSet?(unsigned long)_scissor.y:0,_scissorSet?(unsigned long)_scissor.width:0,_scissorSet?(unsigned long)_scissor.height:0);
++ spesInput=text+parts;
++}
+ // SPES_METAL_DRAWS: what a colour matrix draw is given (the first few).
+ - (void)spesMatrix {
+  static std::atomic<unsigned> said{0};
+@@ -953,6 +1290,7 @@
+ - (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {[self sampler:s index:i stage:1];}
+ - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {[self sampler:s index:i stage:2];}
+ - (void)setDepthStencilState:(id<MTLDepthStencilState>)state {
++ [self spesWallBreak];
+  [self spesFlush];
+  if(state && ![(id)state isKindOfClass:[NBDepthStencil class]]){[self.commandBuffer refuse:@"foreign depth/stencil state"];return;}
+  [self check:nmb_render_set_depth_stencil(self.handle,state?[(NBDepthStencil *)state handle]:nullptr) what:"setDepthStencilState"];
+@@ -960,13 +1298,13 @@
+ - (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode {(void)depthClipMode;}
+ - (void)setViewport:(MTLViewport)v {
+  if(_viewportSet && !memcmp(&v,&_viewport,sizeof v))return;
+- [self spesFlush];_viewport=v;_viewportSet=YES;
++ [self spesFlush];_viewport=v;_viewportSet=YES;if(_wall){_now.viewport=v;_now.viewportSet=true;}
+  const double values[6]={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
+  [self check:nmb_render_set_viewport(self.handle,values) what:"setViewport"];
+ }
+ - (void)setScissorRect:(MTLScissorRect)r {
+  if(_scissorSet && !memcmp(&r,&_scissor,sizeof r))return;
+- [self spesFlush];_scissor=r;_scissorSet=YES;
++ [self spesFlush];_scissor=r;_scissorSet=YES;if(_wall){_now.scissor=r;_now.scissorSet=true;}
+  const uint64_t values[4]={r.x,r.y,r.width,r.height};
+  [self check:nmb_render_set_scissor(self.handle,values) what:"setScissorRect"];
+ }
+@@ -1004,11 +1342,14 @@
+  [self check:nmb_render_set_stencil_reference(self.handle,f,b) what:"setStencilReferenceValues"];
+ }
+ - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
++ [self spesWallBreak];
+  const float c[4]={r,g,b,a};[self check:nmb_render_set_blend_color(self.handle,c) what:"setBlendColor"];
+ }
+ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
+  gDraws++;self.commandBuffer->encodedWork.draws++;
+  if(![self drawAllowed])return;
++ [self spesSum:SpesDraw{t,s,n,nil,MTLIndexTypeUInt16,0,0}];
++ if([self spesWall:SpesDraw{t,s,n,nil,MTLIndexTypeUInt16,0,0} instances:b?0:i])return;
+  if([self spesHold:SpesDraw{t,s,n,nil,MTLIndexTypeUInt16,0,0} instances:b?0:i])return;
+  [self spesMatrix];[self spesDraw:(unsigned)n];
+  if(!nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b))noteSkipped([@"drawPrimitives: " stringByAppendingString:lastError()],true);
+@@ -1025,6 +1366,8 @@
+  if(![(id)b isKindOfClass:[NBBuffer class]]){noteSkipped(b?@"drawIndexedPrimitives: foreign index buffer":@"drawIndexedPrimitives: nil index buffer",true);return;}
+  [self.commandBuffer.resourceOwners addObject:b];
+  if(![self drawAllowed])return;
++ [self spesSum:SpesDraw{t,0,n,(NBBuffer *)b,k,o,v}];
++ if([self spesWall:SpesDraw{t,0,n,(NBBuffer *)b,k,o,v} instances:bi?0:i])return;
+  if([self spesHold:SpesDraw{t,0,n,(NBBuffer *)b,k,o,v} instances:bi?0:i])return;
+  [self spesMatrix];[self spesDraw:(unsigned)n];
+  if(!nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi))
+@@ -1124,6 +1467,7 @@
  - (uint64_t)protectionOptions {return 0;}
  - (void)setProtectionOptions:(uint64_t)options {if(options)[self refuse:[NSString stringWithFormat:@"protection options 0x%llx",options]];}
  - (void)wroteTexture:(id)texture {
@@ -165,7 +516,16 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
   IOSurfaceRef surface=[texture isKindOfClass:[NBTexture class]]?[(NBTexture *)texture surface]:nullptr;
   if(surface)[_writtenSurfaces addObject:(__bridge id)surface];
  }
-@@ -1786,6 +1879,18 @@
+@@ -1302,6 +1646,8 @@
+   }
+   spes->spesDraws+="\n";
+  }
++ id<MTLTexture> c0=d.colorAttachments[0].texture;
++ if(spesWallOn() && c0 && d.colorAttachments[1].texture && c0.width==1125 && c0.height==2436 && c0.pixelFormat==MTLPixelFormatBGRA8Unorm && [(NBTexture *)c0 surface])[spes spesWallOpen];
+  return [self encoder:spes handle:self.committed?nullptr:nmb_render_encoder_new(_handle,&pass) what:@"renderCommandEncoder"];
+ }
+ - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
+@@ -1786,6 +2132,18 @@
  struct NBTargetDeviceArch {uint64_t arch;uint32_t subtype;const char *name;};
  static NBTargetDeviceArch gTargetDeviceInfo={0,0,"NegroniMetal"};
  @implementation NBDeviceMethods
@@ -184,7 +544,7 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
  - (NSString *)name {return gName;}
  - (const void *)targetDeviceInfo {return &gTargetDeviceInfo;}
  // NegroniMetal: _MTLDevice has neither on 20H392 [V Metal.classdump], so each was an unrecognised selector; without them every CIContext
-@@ -1881,7 +1986,7 @@
+@@ -1881,7 +2239,7 @@
   if(!row || row*d.height>length){NBLOG(@"native-metal: newTextureWithBytesNoCopy: %lux%lu fmt %lu does not fit %lu bytes",(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat,(unsigned long)length);return nil;}
   id<MTLBuffer> buffer=[(id<MTLDevice>)self newBufferWithBytesNoCopy:bytes length:(length+page-1)&~(page-1) options:MTLResourceStorageModeShared deallocator:deallocator];
   if(!buffer)return nil;

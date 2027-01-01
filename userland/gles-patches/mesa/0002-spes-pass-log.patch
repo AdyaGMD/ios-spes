@@ -1,0 +1,48 @@
+spes: SPES_GL_PASSES=1 logs each different kind of pass once (size, samples, attachments, tiles or whole)
+
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -691,6 +691,34 @@
+    } else {
+       fd_fence_del(fence);
+    }
++}
++
++/* spes: each different kind of pass once, with SPES_GL_PASSES set */
++extern void ngl_log(const char *fmt, ...);
++static void
++spes_log_batch(struct fd_batch *batch, bool sysmem)
++{
++   static int on = -1;
++   static unsigned seen[64], n;
++   const struct pipe_framebuffer_state *pfb = &batch->framebuffer;
++   if (on < 0)
++      on = getenv("SPES_GL_PASSES") != NULL;
++   if (!on || n >= 64)
++      return;
++   struct pipe_surface *c = pfb->nr_cbufs ? pfb->cbufs[0] : NULL;
++   const unsigned draws = batch->num_draws > 64 ? 64 : batch->num_draws / 8;
++   const unsigned key = pfb->width * 31u + pfb->height * 8191u + pfb->samples * 131071u +
++                        (c ? c->format * 524287u : 0) + (pfb->zsbuf ? 7u : 0) + draws * 2097143u +
++                        batch->cleared * 127u + batch->resolve * 8388593u + sysmem;
++   for (unsigned i = 0; i < n; i++)
++      if (seen[i] == key)
++         return;
++   seen[n++] = key;
++   ngl_log("negronigl: pass %ux%u samples %u colour %s%s depth %s, draws %u cleared %x restore %x resolve %x: %s",
++           pfb->width, pfb->height, pfb->samples, c ? util_format_short_name(c->format) : "none",
++           c && fd_resource(c->texture)->layout.ubwc ? " compressed" : "",
++           pfb->zsbuf ? util_format_short_name(pfb->zsbuf->format) : "none",
++           batch->num_draws, batch->cleared, batch->restore, batch->resolve, sysmem ? "whole" : "tiles");
+ }
+ 
+ void
+@@ -757,6 +785,8 @@
+    fd_reset_wfi(batch);
+ 
+    ctx->stats.batch_total++;
++   if (!batch->nondraw)
++      spes_log_batch(batch, sysmem);
+ 
+    if (batch->nondraw) {
+       DBG("%p: rendering non-draw", batch);
