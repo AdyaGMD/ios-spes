@@ -1,0 +1,18 @@
+spes: the unattended test also takes a picture of the App Library
+
+diff --git a/bsd/dev/spes_autotest.c b/bsd/dev/spes_autotest.c
+index 51565c6..943a524 100644
+--- a/bsd/dev/spes_autotest.c
++++ b/bsd/dev/spes_autotest.c
+@@ -230,6 +230,11 @@ auto_thread(__unused void *arg, __unused wait_result_t wr)
+ 		while (auto_uptime() + 5 < end) {
+ 			auto_swipe(900, 1300, 180, 1300, 160);
+ 			auto_sleep(600);
++			/* 0189: one page to the right, the App Library if no application is open: twice, settled */
++			if (flicks == 2 || flicks == 10) {
++				auto_sleep(1400);
++				sweet_fb_thumbnail(flicks == 2 ? "library" : "library2");
++			}
+ 			auto_swipe(180, 1300, 900, 1300, 160);
+ 			auto_sleep(600);
+ 			flicks += 2;
