@@ -1,26 +1,21 @@
-spes: compressed twins of big unchanging surfaces for CoreAnimation to sample; SpringBoard's snapshot surfaces are logged.
+spes: compressed twins of big unchanging pictures for CoreAnimation to sample; SpringBoard's snapshot surfaces are logged.
 
 --- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
 +++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
-@@ -10,6 +10,7 @@
- #import <Metal/Metal.h>
- #import <IOSurface/IOSurfaceRef.h>
- #import <objc/runtime.h>
-+#include <unordered_set>
- #include <algorithm>
- #include <atomic>
- #include <mutex>
-@@ -161,6 +162,9 @@
+@@ -161,7 +161,12 @@
  @property(nonatomic,strong) id<MTLTexture> parent;
  @property(nonatomic,strong) id<MTLHeap> parentHeap;
  @property(nonatomic) NSUInteger heapOffset;
 +@property(nonatomic,strong) id spesTwin;   // spes: see spesTwinFor
-+@property(nonatomic) uint64_t spesSince,spesSeed;
++@property(nonatomic) uint64_t spesSince;
++@property(nonatomic) bool spesImage;       // a picture over a buffer or the caller's memory, only ever sampled
 +@property(nonatomic) int spesState;
  @end
++static void spesTwinDrop(NBTexture *t);
  @implementation NBBuffer
  - (void)dealloc {
-@@ -198,6 +202,10 @@
+  if(_deallocator)noteNoCopyDealloc(self);   // NegroniMetal (flame/0006)
+@@ -198,6 +203,10 @@
  static void (*gSurfaceHook)(const void *base,uint64_t bytes,uint32_t surface);
  extern "C" void native_bridge_metal_set_surface_hook(void (*hook)(const void *,uint64_t,uint32_t)) {gSurfaceHook=hook;}
  static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
@@ -31,30 +26,44 @@ spes: compressed twins of big unchanging surfaces for CoreAnimation to sample; S
   struct Key {uint64_t identity,address,bytes;};
   const Key value={IOSurfaceGetID(surface),(uintptr_t)base,bytes};
   NSValue *key=value.identity?[NSValue valueWithBytes:&value objCType:@encode(Key)]:nil;
-@@ -656,6 +664,73 @@
+@@ -297,6 +306,7 @@
+ - (id<MTLResource>)rootResource {return _parent?[(NBTexture *)_parent rootResource]:(id<MTLResource>)self;}
+ - (MTLResourceID)gpuResourceID {MTLResourceID r;r._impl=(uint64_t)(uintptr_t)self;return r;}
+ - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
++ spesTwinDrop(self);
+  const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
+  const uint64_t length=(r.size.depth>1?image*(r.size.depth-1):0)+row*r.size.height;
+  if(!nmb_texture_replace(_handle,region,level,slice,bytes,row,image,length))NBLOG(@"native-metal: replaceRegion refused: %@",lastError());
+@@ -350,7 +360,9 @@
+ }
+ @implementation NBBuffer (Textures)
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row {
+- return (id<MTLTexture>)textureOnBuffer(self,d,offset,row,false);
++ NBTexture *texture=textureOnBuffer(self,d,offset,row,false);
++ if(d.usage==MTLTextureUsageShaderRead && d.textureType==MTLTextureType2D && d.mipmapLevelCount==1)texture.spesImage=true;   // spes: see spesTwinFor
++ return (id<MTLTexture>)texture;
+ }
+ - (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
+  NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
+@@ -655,7 +667,75 @@
+    buffer.wrapped,(unsigned long)nmb_buffer_length(buffer.handle),commandBuffer.label);
    return;
   }
- }
++}
 +/*
-+ * spes: compressed twins. CoreAnimation draws the wallpaper's layers (1326x1326, 1271x1823, ... pictures other processes made, kept as
-+ * plain rows in IOSurfaces) into every frame; the A610 reads plain rows at about half the speed of its own compressed tiles (vkbench).
-+ * In backboardd a big surface that has been sampled unchanged for a while is copied once into a texture of the GPU's own layout, which is
-+ * bound in its place until the surface's seed moves. Other processes' writes move the seed; backboardd's own do not (gSeedBump), so a
-+ * surface it has ever drawn into gets none. The idea of a copy refreshed by seed is the davinci port's (HakiosMetalCA.m, MIT).
++ * spes: compressed twins. CoreAnimation draws the wallpaper's layers (1326x1326, 1271x1823, ... pictures other processes made, in shared
++ * memory as plain rows) into every frame; the A610 reads plain rows at about half the speed of its own compressed tiles (vkbench).
++ * In backboardd a big picture that is still sampled after a while is copied once into a texture of the GPU's own layout, which is bound in
++ * its place. Only shader-read textures over a buffer or the caller's memory: CoreAnimation makes those for images, and a new one when an
++ * image changes; a write through Metal drops the twin. Never IOSurfaces: apps draw into those without telling (their seed stays 0 here).
 + * SPES_TWINS=0 turns it off.
 + */
 +static std::mutex gSpesTwinLock;
-+static std::unordered_set<uint32_t> gSpesWritten;
 +static std::atomic<int64_t> gSpesTwinBytes{0};
-+static std::atomic<uint64_t> gSpesTwinBinds{0};
 +static bool spesTwinsOn() {
 + static const bool on=[]{const char *v=getenv("SPES_TWINS");return !(v && *v=='0') && !strcmp(getprogname(),"backboardd");}();
 + return on;
-+}
-+static void spesWritten(IOSurfaceRef surface) {
-+ if(!spesTwinsOn())return;
-+ std::lock_guard<std::mutex> lock(gSpesTwinLock);gSpesWritten.insert(IOSurfaceGetID(surface));
-+}
+ }
 +@interface SpesTwin : NSObject
 +@property(nonatomic,strong) id<MTLTexture> texture;
 +@property(nonatomic) int64_t bytes;
@@ -62,18 +71,27 @@ spes: compressed twins of big unchanging surfaces for CoreAnimation to sample; S
 +@implementation SpesTwin
 +- (void)dealloc {gSpesTwinBytes-=_bytes;}
 +@end
++static void spesTwinDrop(NBTexture *t) {
++ if(!t.spesImage)return;
++ std::lock_guard<std::mutex> lock(gSpesTwinLock);t.spesTwin=nil;t.spesSince=0;t.spesState=3;   // one that is written to is not tried again
++}
 +// The texture to sample instead, or nil.
 +static NBTexture *spesTwinFor(NBTexture *t) {
-+ if(!spesTwinsOn() || !t.surface || t.parent || t.offset)return nil;
-+ if(t.width*t.height<250000 || (t.pixelFormat!=MTLPixelFormatBGRA8Unorm && t.pixelFormat!=MTLPixelFormatBGRA8Unorm_sRGB) ||
-+    t.textureType!=MTLTextureType2D || t.mipmapLevelCount!=1)return nil;
-+ const uint32_t surface=IOSurfaceGetID(t.surface),seed=IOSurfaceGetSeed(t.surface);const uint64_t now=nowUs();
-+ static uint64_t lastBuilt=0;
++ if(!spesTwinsOn())return nil;
++ if(t.width*t.height>=1000000 && !t.spesSince) {   // what the big sampled textures are
++  static std::atomic<unsigned> told{0};
++  if(told++<60)NBLOG(@"native-metal: samples %lux%lu f%lu usage %lu rows %lu offset %lu%s%s surface %u seed %u",(unsigned long)t.width,(unsigned long)t.height,
++   (unsigned long)t.pixelFormat,(unsigned long)t.usage,(unsigned long)t.rowBytes,(unsigned long)t.offset,t.spesImage?" image":"",t.parent?" view":"",
++   t.surface?IOSurfaceGetID(t.surface):0,t.surface?IOSurfaceGetSeed(t.surface):0);
++  if(!t.spesImage)t.spesSince=nowUs();
++ }
++ if(!t.spesImage)return nil;
++ if(t.width*t.height<250000 || (t.pixelFormat!=MTLPixelFormatBGRA8Unorm && t.pixelFormat!=MTLPixelFormatBGRA8Unorm_sRGB))return nil;
++ const uint64_t now=nowUs();static uint64_t lastBuilt=0;
 + std::unique_lock<std::mutex> lock(gSpesTwinLock);
-+ if(gSpesWritten.count(surface)){t.spesTwin=nil;t.spesState=0;return nil;}
-+ if(t.spesSince==0 || t.spesSeed!=seed){t.spesSince=now;t.spesSeed=seed;t.spesTwin=nil;t.spesState=0;return nil;}
-+ if(t.spesState==2){gSpesTwinBinds++;return (NBTexture *)[(SpesTwin *)t.spesTwin texture];}
-+ if(t.spesState!=0 || now-t.spesSince<300000 || now-lastBuilt<30000)return nil;
++ if(t.spesState==2)return (NBTexture *)[(SpesTwin *)t.spesTwin texture];
++ if(!t.spesSince)t.spesSince=now;
++ if(t.spesState!=0 || now-t.spesSince<200000 || now-lastBuilt<30000)return nil;
 + const int64_t bytes=(int64_t)(t.width*t.height*4);
 + if(gSpesTwinBytes.load()+bytes>(int64_t)128<<20)return nil;
 + lastBuilt=now;t.spesState=1;
@@ -89,48 +107,45 @@ spes: compressed twins of big unchanging surfaces for CoreAnimation to sample; S
 +             toTexture:copy destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
 + [blit endEncoding];
 + [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
-+  const bool good=done.status==MTLCommandBufferStatusCompleted;
-+  std::lock_guard<std::mutex> lock(gSpesTwinLock);
-+  if(t.spesState!=1 || t.spesSeed!=seed)return;     // the surface changed meanwhile: started over
-+  if(!good || IOSurfaceGetSeed(t.surface)!=seed){t.spesState=good?0:3;t.spesSince=0;return;}
-+  t.spesTwin=twin;t.spesState=2;
++  std::lock_guard<std::mutex> hold(gSpesTwinLock);
++  if(t.spesState!=1)return;
++  if(done.status==MTLCommandBufferStatusCompleted){t.spesTwin=twin;t.spesState=2;}else t.spesState=3;
 + }];
 + lock.unlock();                    // the handler takes it
 + [commands commit];
-+ static unsigned told=0;
-+ if(told++<24)NBLOG(@"native-metal: twin of surface %u %lux%lu, %lld KB of twins",surface,(unsigned long)t.width,(unsigned long)t.height,(long long)(gSpesTwinBytes.load()>>10));
++ static std::atomic<unsigned> told{0};
++ if(told++<24)NBLOG(@"native-metal: twin of a %lux%lu picture, %lld KB of twins",(unsigned long)t.width,(unsigned long)t.height,(long long)(gSpesTwinBytes.load()>>10));
 + return nil;
 +}
 +
  @implementation NBEncoder
  - (void)dealloc {if(_handle)nmb_encoder_discard(_handle);}
  - (bool)check:(bool)ok what:(const char *)what {
-@@ -696,6 +771,10 @@
+@@ -696,6 +776,10 @@
  - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
   if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
   if(texture)[_commandBuffer.resourceOwners addObject:texture];
 + if(stage==2 && texture)if(NBTexture *twin=spesTwinFor((NBTexture *)texture)) {
-+  [_commandBuffer.resourceOwners addObject:twin];[_commandBuffer.surfaces addObject:texture];
++  [_commandBuffer.resourceOwners addObject:twin];
 +  [self check:nmb_encoder_set_texture(_handle,stage,twin.handle,(uint32_t)index) what:"setTexture"];return;
 + }
   if(texture && [(NBTexture *)texture surface])[_commandBuffer.surfaces addObject:texture];
   if(texture && (texture.usage&MTLTextureUsageShaderWrite))[_commandBuffer wroteTexture:texture];   // NegroniMetal: may be written
   [self check:nmb_encoder_set_texture(_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"];
-@@ -1125,7 +1204,7 @@
+@@ -1124,6 +1208,7 @@
+ - (uint64_t)protectionOptions {return 0;}
  - (void)setProtectionOptions:(uint64_t)options {if(options)[self refuse:[NSString stringWithFormat:@"protection options 0x%llx",options]];}
  - (void)wroteTexture:(id)texture {
++ if([texture isKindOfClass:[NBTexture class]])spesTwinDrop((NBTexture *)texture);
   IOSurfaceRef surface=[texture isKindOfClass:[NBTexture class]]?[(NBTexture *)texture surface]:nullptr;
-- if(surface)[_writtenSurfaces addObject:(__bridge id)surface];
-+ if(surface){spesWritten(surface);[_writtenSurfaces addObject:(__bridge id)surface];}
+  if(surface)[_writtenSurfaces addObject:(__bridge id)surface];
  }
- - (void)refuse:(NSString *)what {
-  if(!self.encodeFailure){self.encodeFailure=what;NBLOG(@"native-metal: command buffer refused: %@",what);}
-@@ -1266,7 +1345,7 @@
-  auto attachment=[&](MTLRenderPassAttachmentDescriptor *a,NmbPassAttachment &out)->bool {
-   if(!a.texture)return true;
-   if(![(id)a.texture isKindOfClass:[NBTexture class]])return false;
--  NBTexture *texture=(NBTexture *)a.texture;if(texture.surface){[_surfaces addObject:texture];[_writtenSurfaces addObject:(__bridge id)texture.surface];}
-+  NBTexture *texture=(NBTexture *)a.texture;if(texture.surface){spesWritten(texture.surface);[_surfaces addObject:texture];[_writtenSurfaces addObject:(__bridge id)texture.surface];}
-   [_resourceOwners addObject:texture];
-   out.texture=texture.handle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
-   return true;
+@@ -1881,7 +1966,7 @@
+  if(!row || row*d.height>length){NBLOG(@"native-metal: newTextureWithBytesNoCopy: %lux%lu fmt %lu does not fit %lu bytes",(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat,(unsigned long)length);return nil;}
+  id<MTLBuffer> buffer=[(id<MTLDevice>)self newBufferWithBytesNoCopy:bytes length:(length+page-1)&~(page-1) options:MTLResourceStorageModeShared deallocator:deallocator];
+  if(!buffer)return nil;
+- return (id<MTLTexture>)textureOnBuffer((NBBuffer *)buffer,d,0,row,false);
++ NBTexture *texture=textureOnBuffer((NBBuffer *)buffer,d,0,row,false);texture.spesImage=true;return (id<MTLTexture>)texture;
+ }
+ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBacked:(BOOL)backed {
+  (void)backed;
