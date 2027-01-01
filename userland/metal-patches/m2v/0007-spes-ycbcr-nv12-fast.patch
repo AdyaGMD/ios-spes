@@ -1,0 +1,136 @@
+diff --git a/crates/metal2vulkan/src/bind/ycbcr_convert.rs b/crates/metal2vulkan/src/bind/ycbcr_convert.rs
+index bb4f3bd..875030a 100644
+--- a/crates/metal2vulkan/src/bind/ycbcr_convert.rs
++++ b/crates/metal2vulkan/src/bind/ycbcr_convert.rs
+@@ -771,10 +771,6 @@ fn typed_module(output: YCbCrOutput) -> BResult<TypedModule> {
+     };
+     let image = f.module().global_value(image)?;
+     let converted: ArmFn<'_, ()> = Box::new(move |f, _| {
+-        // The luma code.
+-        let row = f.binary(BinOp::IMul, y, luma_row)?;
+-        let row = f.binary(BinOp::IAdd, luma_offset, row)?;
+-        let luma = cx.code(f, held, row, x)?;
+         // The chroma codes: the four nearest chroma texels, weighted 9 / 3 / 3 / 1, along a
+         // direct axis the nearest alone, weighted 4.
+         let wide = f.binary(BinOp::IAdd, width, halved_across)?;
+@@ -786,27 +782,102 @@ fn typed_module(output: YCbCrOutput) -> BResult<TypedModule> {
+         let four = cx.uint(f, 4)?;
+         let wx1 = f.binary(BinOp::ISub, four, wx)?;
+         let wy1 = f.binary(BinOp::ISub, four, wy)?;
+-        let mut sums = [zero, zero];
+-        for (cy, wy) in [(y0, wy), (y1, wy1)] {
+-            let row = f.binary(BinOp::IMul, cy, chroma_row)?;
+-            let row = f.binary(BinOp::IAdd, chroma_offset, row)?;
+-            for (cx_, wx) in [(x0, wx), (x1, wx1)] {
+-                let weight = f.binary(BinOp::IMul, wx, wy)?;
+-                // The pair's Cb, code `2 x` of the row, and its Cr after it.
+-                let cb = f.binary(BinOp::ShiftLeftLogical, cx_, one)?;
+-                for (component, sum) in sums.iter_mut().enumerate() {
+-                    let index = match component {
+-                        0 => cb,
+-                        _ => f.binary(BinOp::IAdd, cb, one)?,
+-                    };
+-                    let code = cx.code(f, held, row, index)?;
+-                    let term = f.binary(BinOp::IMul, weight, code)?;
+-                    *sum = f.binary(BinOp::IAdd, *sum, term)?;
++        // Fast path for 8-bit unpacked planes with 4-byte-aligned offsets and rows (e.g. NV12
++        // 420f/420v): luma takes 1 aligned u32 load instead of 2, and each CbCr pair sits inside
++        // a single u32 word (sharing the word load when x0 and x1 fall in the same u32), cutting
++        // 18 storage-buffer loads and 9 integer divisions per pixel down to 3-5 loads and 0 divs.
++        let three = cx.uint(f, 3)?;
++        let two = cx.uint(f, 2)?;
++        let eight = cx.uint(f, 8)?;
++        let ff = cx.uint(f, 0xff)?;
++        let u_bad = f.binary(BinOp::ISub, unit, one)?;
++        let p_bad = f.binary(BinOp::ISub, per, one)?;
++        let m_bad = f.binary(BinOp::BitwiseXor, max, ff)?;
++        let o_bad = f.binary(BinOp::BitwiseOr, luma_offset, luma_row)?;
++        let o_bad = f.binary(BinOp::BitwiseOr, o_bad, chroma_offset)?;
++        let o_bad = f.binary(BinOp::BitwiseOr, o_bad, chroma_row)?;
++        let o_bad = f.binary(BinOp::BitwiseAnd, o_bad, three)?;
++        let bad = f.binary(BinOp::BitwiseOr, u_bad, p_bad)?;
++        let bad = f.binary(BinOp::BitwiseOr, bad, shift)?;
++        let bad = f.binary(BinOp::BitwiseOr, bad, step)?;
++        let bad = f.binary(BinOp::BitwiseOr, bad, m_bad)?;
++        let bad = f.binary(BinOp::BitwiseOr, bad, o_bad)?;
++        let fast_nv12 = f.binary(BinOp::IEqual, bad, zero)?;
++        let fast_fn: ArmFn<'_, ()> = Box::new(move |f, _| {
++            let l_row = f.binary(BinOp::IMul, y, luma_row)?;
++            let l_row = f.binary(BinOp::IAdd, luma_offset, l_row)?;
++            let l_at = f.binary(BinOp::IAdd, l_row, x)?;
++            let l_word = cx.word(f, l_at)?;
++            let l_lane = f.binary(BinOp::BitwiseAnd, l_at, three)?;
++            let l_shift = f.binary(BinOp::ShiftLeftLogical, l_lane, three)?;
++            let l_shifted = f.binary(BinOp::ShiftRightLogical, l_word, l_shift)?;
++            let luma = f.binary(BinOp::BitwiseAnd, l_shifted, ff)?;
++            let mut sums = [zero, zero];
++            for (cy, wy) in [(y0, wy), (y1, wy1)] {
++                let row = f.binary(BinOp::IMul, cy, chroma_row)?;
++                let row = f.binary(BinOp::IAdd, chroma_offset, row)?;
++                let cb0_off = f.binary(BinOp::ShiftLeftLogical, x0, one)?;
++                let at0 = f.binary(BinOp::IAdd, row, cb0_off)?;
++                let idx0 = f.binary(BinOp::ShiftRightLogical, at0, two)?;
++                let p0 = f.access_chain(cx.bytes, &[zero, idx0])?;
++                let w0 = f.load(p0, MemAccess::default())?;
++                let cb1_off = f.binary(BinOp::ShiftLeftLogical, x1, one)?;
++                let at1 = f.binary(BinOp::IAdd, row, cb1_off)?;
++                let idx1 = f.binary(BinOp::ShiftRightLogical, at1, two)?;
++                let same_w = f.binary(BinOp::IEqual, idx0, idx1)?;
++                let load_w1: ArmFn<'_, ()> = Box::new(move |f, _| {
++                    let p1 = f.access_chain(cx.bytes, &[zero, idx1])?;
++                    let w1 = f.load(p1, MemAccess::default())?;
++                    Ok(ArmEnd::FallThrough(vec![w1]))
++                });
++                let reuse_w0: ArmFn<'_, ()> = Box::new(move |_f, _| {
++                    Ok(ArmEnd::FallThrough(vec![w0]))
++                });
++                let w1 = f.if_(&mut (), same_w, reuse_w0, Some(load_w1))?.0[0];
++                for (at, w, wx) in [(at0, w0, wx), (at1, w1, wx1)] {
++                    let lane = f.binary(BinOp::BitwiseAnd, at, two)?;
++                    let sh = f.binary(BinOp::ShiftLeftLogical, lane, three)?;
++                    let pair = f.binary(BinOp::ShiftRightLogical, w, sh)?;
++                    let cb = f.binary(BinOp::BitwiseAnd, pair, ff)?;
++                    let cr_sh = f.binary(BinOp::ShiftRightLogical, pair, eight)?;
++                    let cr = f.binary(BinOp::BitwiseAnd, cr_sh, ff)?;
++                    let weight = f.binary(BinOp::IMul, wx, wy)?;
++                    let t0 = f.binary(BinOp::IMul, weight, cb)?;
++                    let t1 = f.binary(BinOp::IMul, weight, cr)?;
++                    sums[0] = f.binary(BinOp::IAdd, sums[0], t0)?;
++                    sums[1] = f.binary(BinOp::IAdd, sums[1], t1)?;
+                 }
+             }
+-        }
++            Ok(ArmEnd::FallThrough(vec![luma, sums[0], sums[1]]))
++        });
++        let slow_fn: ArmFn<'_, ()> = Box::new(move |f, _| {
++            let row = f.binary(BinOp::IMul, y, luma_row)?;
++            let row = f.binary(BinOp::IAdd, luma_offset, row)?;
++            let luma = cx.code(f, held, row, x)?;
++            let mut sums = [zero, zero];
++            for (cy, wy) in [(y0, wy), (y1, wy1)] {
++                let row = f.binary(BinOp::IMul, cy, chroma_row)?;
++                let row = f.binary(BinOp::IAdd, chroma_offset, row)?;
++                for (cx_, wx) in [(x0, wx), (x1, wx1)] {
++                    let weight = f.binary(BinOp::IMul, wx, wy)?;
++                    let cb = f.binary(BinOp::ShiftLeftLogical, cx_, one)?;
++                    for (component, sum) in sums.iter_mut().enumerate() {
++                        let index = match component {
++                            0 => cb,
++                            _ => f.binary(BinOp::IAdd, cb, one)?,
++                        };
++                        let code = cx.code(f, held, row, index)?;
++                        let term = f.binary(BinOp::IMul, weight, code)?;
++                        *sum = f.binary(BinOp::IAdd, *sum, term)?;
++                    }
++                }
++            }
++            Ok(ArmEnd::FallThrough(vec![luma, sums[0], sums[1]]))
++        });
++        let loaded = f.if_(&mut (), fast_nv12, fast_fn, Some(slow_fn))?.0;
++        let luma = loaded[0];
++        let sums = [loaded[1], loaded[2]];
+         // `C = (S + 8) >> 4`.
+-        let eight = cx.uint(f, 8)?;
+         let mut chroma = [zero, zero];
+         for (c, sum) in chroma.iter_mut().zip(sums) {
+             let rounded = f.binary(BinOp::IAdd, sum, eight)?;

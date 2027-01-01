@@ -1,0 +1,22 @@
+spes: retry kept wallpaper capture instead of permanently disabling with state 3
+
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -1056,7 +1056,7 @@
+  const SpesWallDraw *model=nullptr;
+  for(const SpesWallDraw &h:_held)if(h.state.pipeline.spesOpaque==2 && h.draw.count==6 && h.state.texture[3]){model=&h;break;}
+  std::vector<uint8_t> v;
+- if(!picture || !second || !model || !spesFetch(model->draw,model->state.vertex[1],v)){gWall.state=3;NBLOG(@"native-metal: wallpaper cannot be kept");return;}
++ if(!picture || !second || !model || !spesFetch(model->draw,model->state.vertex[1],v)){gWall.state=0;static unsigned n=0;if(n++<8)NBLOG(@"native-metal: wallpaper cannot be kept (%u), will retry",n);return;}
+  std::vector<uint8_t> quad(6*48);const float corner[6][2]={{0,0},{1,0},{0,1},{1,0},{1,1},{0,1}};
+  for(unsigned i=0;i<6;i++) {
+   memcpy(&quad[i*48],&v[0],48);const float at[6]={corner[i][0]*1125,corner[i][1]*2436,0,1,corner[i][0],corner[i][1]};
+@@ -1065,7 +1065,7 @@
+  MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
+  for(unsigned i=0;i<2;i++){pass.colorAttachments[i].texture=i?second:picture;pass.colorAttachments[i].loadAction=MTLLoadActionClear;pass.colorAttachments[i].storeAction=i?MTLStoreActionDontCare:MTLStoreActionStore;}
+  id<MTLCommandBuffer> commands=[queue commandBuffer];id<MTLRenderCommandEncoder> e=[commands renderCommandEncoderWithDescriptor:pass];
+- if(!e){gWall.state=3;return;}
++ if(!e){gWall.state=0;return;}
+  for(const SpesWallDraw &h:_held) {
+   [e setRenderPipelineState:(id<MTLRenderPipelineState>)h.state.pipeline];
+   for(unsigned i=0;i<8;i++)for(int stage=1;stage<3;stage++) {
