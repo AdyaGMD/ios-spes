@@ -1,4 +1,21 @@
-# START HERE: handoff to the next agent, 2027-01-01 (15:13)
+# START HERE: handoff to the next agent, 2027-01-01 (15:20)
+
+Phone: root **b83-ubwc-sysmem** (rollback: `tools/spes-root-sync.py rollback research/spes-b83-ubwc-sysmem --write`), in OrangeFox
+recovery (`ro.product.device` == `spes`), running **`shim/out/spes-ios-graphics-all72.img`** (kernel `0197` `trust-surface-seed`, `spesubwc=1`, `spesauto=140`).
+Focus: **speed** (video playback + whole-iOS GPU work) in **hands-free** loops; visual fixes and right-side volume slider parked/dropped.
+Full resolution only (`1125x2436`: lowering it is "cheating" to the user). Target 17 ms a frame.
+
+Observed (2027-01-01 speed run `b83`, logs in `research/loop/` and `research/loop/peek/peek-b83/`):
+- **`b83-ubwc-sysmem`** (`all72.img`, `TU_DEBUG=noconform,sysmem` — UBWC ON + sysmem, single-variable change vs `b82`):
+  - **Home Screen broke sub-17 ms (`7 of 8` windows `< 16.67 ms`)**:
+    - GPU mean: **`17.61 -> 16.32 ms`** (`15.23–17.54 ms`, **`-7.3%`**).
+    - Frame rate: **`27.3 -> 29.6 fps`** (`36.64 -> 33.78 ms/f`), `1-vsync` (60 fps): **`28.9% -> 35.2%`** (`317 -> 470` frames).
+    - Switcher (`#9` vs `b82#10`): **`17.59 -> 16.24 ms`**, `1-vsync`: **`105 -> 118`**.
+  - **Video (`AVPlayer` 720p + `WKWebView` 360p)**: **`282 f / 5006 ms (56.3 fps!)`, `263/282` (93.3%) 1-vsync**, `WKWebView` **`0/241` dropped for 12 s**, `24/408 (5.9%)` total; `stale 0` on every window; `shots-all72-b83.png` crisp RGB on both players.
+  - Note: `drawn while shown` rose `23 -> 206` during video (faster frame completion timing; zero stale frames).
+  - Next: **`b84-ubwc-auto`** (`TU_DEBUG=noconform` — UBWC ON + `0003` per-pass GMEM/sysmem autotune).
+
+# Previous handoff, 2027-01-01 (15:13)
 
 Phone: root **b82-native-ycbcr** (rollback: `tools/spes-root-sync.py rollback research/spes-b82-native-ycbcr --write`), in OrangeFox
 recovery (`ro.product.device` == `spes`), running **`shim/out/spes-ios-graphics-all72.img`** (kernel `0197` `trust-surface-seed`, `spesubwc=1`, `spesauto=140`).
