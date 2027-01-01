@@ -1,3 +1,39 @@
+# START HERE: handoff to the next agent, 2027-01-01 (11:10)
+
+Phone: root b60 (b58 + Instagram), last test run all69 (kernel 0194), left in OrangeFox. Play image: shim/out/spes-ios-graphics-all69play.img.
+Goals the user set, in no order given: (1) video in Safari, (2) icons drawn wrong, (3) app switcher previews wrong, (4) flashing on the home
+screen, (5) Instagram quits. Full resolution only (1125x2436: lowering it is "cheating" to the user). Target 17 ms a frame.
+
+Observed:
+- APP SWITCHER: swiping up shows no app cards: blurred home screen, icon and name on top, and one purple strip about 280 px wide at the left.
+  Seen by the user on the panel AND in our captured pictures (research/loop/shots-all69.png, run 110237), so it is in the composed frame,
+  not in the display pipe. Icons there look scrambled in blocks.
+- HOME SCREEN FLASHING: the user still sees it with all69play. Captures do not show it.
+- INSTAGRAM 431 (modified build with IGFormat, no PlugIns, signed by edit-b60.sh): opens, shows its splash, is gone within 13 s. No `CRASH Instagram`
+  line, so probably it exits or is killed, or the reporter missed it. Not on the Metal list (bundle clients.local or /var/db/negronimetal/clients), not on the GLES list.
+- VIDEO: AVPlayer in an app works (720p H.264, 30 of 30 fps). Safari not tested. SpesVideo.app on b60 also has a WKWebView page playing the clip
+  from a file and through MSE; results go to /private/var/tmp/spesvideo.txt ("web:" lines). Never run yet: make dev.spes.appopen open dev.spes.video.
+
+Guesses to test first (cheap, one root batch each, or env lines only):
+- (3) and maybe (2), (4): the frame-cost shortcuts of 2027-01-01 in NativeBridgeMetalFrontend.mm. A 284 px wide strip is the size of the
+  blur's small picture. In /private/var/db/negronimetal/env set SPES_SMALL_CUBE=0, then SPES_WALL=0, then SPES_LUMA_BOOST=1, one at a time. spesHold
+  (drops fills hidden under an opaque picture) has no switch of its own: spesOpaque==3 there was added last (b54). Also compare the older b53 behaviour.
+  For which draws a frame has: SPES_METAL_DRAWS=1 (names.txt), as in research/batch14/edit-b53.sh.
+- (4): `drawn while shown` in `SWEET FB: pace` (0195 only) and the unexplained display pipe error 0xff0001 with compression (all68lin.img is without).
+
+How to work (phone plugged in; the user puts it into Fastboot with Power + Volume down when it hangs):
+- NEVER `fastboot getvar`. Only `fastboot boot IMAGE`, never flash. Check `adb shell getprop ro.product.device` is spes: a b4q phone is also used here.
+- Root change: tools/spes-root-batch.sh NAME EDIT.sh --write in OrangeFox (about 2.5 min; rollback line is printed). Start from userland/apps/edit-b60.sh;
+  the full history of edits is research/batch14/. The user allowed root changes and temporary boots without asking; batch them.
+- Test run: tools/spes-run-report.sh all69 (boots, unlocks, swipes, resets, pulls log, pictures research/loop/shots-all69.png, files in research/loop/peek; 4 min).
+- Kernel: research/gpu-buildtree/xnu (git, one commit a patch) -> xnu/patches/NNNN -> tools/kcheck.sh -> push -> `gh workflow run xnu.yml -R AdyaGMD/ios-spes
+  --ref games -f runner=macos-15` (6 min) -> tools/spes-auto-image.sh KERNEL NAME 140 70 "sweetnull=GeometryJump,spesapp spesubwc=1" with SPES_SCALE=3
+  SPES_GPU_MHZ=1115 (0 0 instead of 140 70: play image). The boot line is full: no more arguments fit.
+- Metal: edit research/metal-build/src/..., tools/spes-front-patch.sh, then IP10_PIN=c0a451f METAL_BUILD_DIR=$PWD/research/metal-build bash
+  tools/build-spes-metal-macos.sh research/ip10-c0a451f research/ios-flame research/metal2vulkan "$(xcrun --sdk iphoneos --show-sdk-path)"
+  research/turnip-build/libvulkan_freedreno.dylib. The root edit copies the result from research/metal-build/stage.
+- Look at the pictures after every drawing change: two "speedups" broke the App Library before. Branches: push to autotest and games. IPAs stay out of git.
+
 # App Library fixed, compressed screen, wallpaper twins; scrolling 32-34 ms of 17, 2027-01-01 (03:10)
 
 - Phone: root b46, kernel 0193 (CI 53076099276, xnu/out-0193), images shim/out/spes-ios-graphics-all68{,play,lin}.img. After a test run it
