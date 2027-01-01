@@ -1,33 +1,62 @@
-# START HERE: handoff to the next agent, 2027-01-01 (11:10)
+# START HERE: handoff to the next agent, 2027-01-01 (12:10)
 
-Phone: root b60 (b58 + Instagram), last test run all69 (kernel 0194), left in OrangeFox. Play image: shim/out/spes-ios-graphics-all69play.img.
-Goals the user set, in no order given: (1) video in Safari, (2) icons drawn wrong, (3) app switcher previews wrong, (4) flashing on the home
-screen, (5) Instagram quits. Full resolution only (1125x2436: lowering it is "cheating" to the user). Target 17 ms a frame.
+Phone: root **b66-insta-paths** (rollback: `tools/spes-root-sync.py rollback research/spes-b66-insta-paths --write`), booted on
+`shim/out/spes-ios-graphics-all71play.img` (kernel `0196`, CI `53130791810`, commit `db1f862`, **NO `spesauto=`** — stays on while the user
+logs in to Instagram). Full resolution only (`1125x2436`: lowering it is "cheating" to the user). Target 17 ms a frame.
 
-Observed:
-- APP SWITCHER: swiping up shows no app cards: blurred home screen, icon and name on top, and one purple strip about 280 px wide at the left.
-  Seen by the user on the panel AND in our captured pictures (research/loop/shots-all69.png, run 110237), so it is in the composed frame,
-  not in the display pipe. Icons there look scrambled in blocks.
-- HOME SCREEN FLASHING: the user still sees it with all69play. Captures do not show it.
-- INSTAGRAM 431 (modified build with IGFormat, no PlugIns, signed by edit-b60.sh): opens, shows its splash, is gone within 13 s. No `CRASH Instagram`
-  line, so probably it exits or is killed, or the reporter missed it. Not on the Metal list (bundle clients.local or /var/db/negronimetal/clients), not on the GLES list.
-- VIDEO: AVPlayer in an app works (720p H.264, 30 of 30 fps). Safari not tested. SpesVideo.app on b60 also has a WKWebView page playing the clip
-  from a file and through MSE; results go to /private/var/tmp/spesvideo.txt ("web:" lines). Never run yet: make dev.spes.appopen open dev.spes.video.
+Observed (2027-01-01 session):
+- **INSTAGRAM WORKS (goal 5 — login screen rendered, user logging in):**
+  - First blocker (`b65-insta`): all 14 Mach-O binaries in `/Applications/Instagram.app` (`Instagram`, `FBSharedFramework`, `GoogleCast`,
+    `SpotifyiOS`, `libavcodec`, `libavutil`, `CydiaSubstrate` + `Libraries/*` + `Commands/cynject`, `IGFormat.dylib`, `Sideload Keychain Fix.dylib`)
+    were mode `0644` (no execute bit), unlike `GeometryJump`/`SpesVideo` (`0755`). After `chmod 755`, Instagram executed and crashed in `dyld`:
+    `Library not loaded: @rpath/FBSharedFramework.framework/FBSharedFramework ... (security policy does not allow @ path expansion)`.
+  - Cause: `SWEET AMFI` marks signed root-fs binaries as `CS_PLATFORM_BINARY` (`sweet_amfi.c:272`) and returns `ENOPOLICY` for AMFI syscall `0x5a`
+    (`amfi_check_dyld_policy_self`, logged as `SWEET AMFI: ... request 0x5a (no policy)`). `GeometryJump` only had weak `@executable_path/` dylibs;
+    Instagram links 5 frameworks non-weakly via `@rpath/`.
+  - Fix (`b66-insta-paths`, no kernel rebuild): rewrote all `@rpath/` and `@executable_path/` refs in `Instagram.app` (and embedded frameworks/dylibs)
+    to `/Applications/Instagram.app/Frameworks/...` with `install_name_tool`, kept `0755`, re-signed inside-out with ad-hoc signatures and
+    `research/batch14/instagram.entitlements` (`codesign -v` OK). Result (`spes-ios-graphics-all71-b66-insta-20270101-120642.txt`,
+    `research/loop/shots-all71-b66-insta.png`): `exec Instagram`, **0 crashes**, dark and light login screens + keyboard rendered cleanly.
+    No `not listed` Metal line for Instagram during login. Note: `b66-insta-paths` still has `dev.spes.appopen` launching `com.burbn.instagram` at `spesrun 75`.
+- **APP SWITCHER (goal 3 — parked by user request after ruling out frontend shortcuts and UBWC):**
+  - `b61-nosmall` (`SPES_SMALL_CUBE=0`, `all69` + `all71`): Today View rose 15–17 -> 26 ms; `metal.log` showed `small colour tables 0, not 865`.
+    User opened apps and saw the app switcher was still broken (`shots-all71-b61-nosmall.png` frame 5 showed Settings crisp on the right, dark card on left).
+  - `b62-alloff` / `b63-swtest` / `b64-swtest2` (`SPES_SMALL_CUBE=0`, `SPES_WALL=0` [also disables `nmb_render_color_unused(1)`],
+    `SPES_HIDDEN_FILLS=0`, `SPES_LUMA_BOOST=1`, `SPES_TWINS=0`, `SPES_METAL_DRAWS=/private/var/db/negronimetal/names.txt`):
+    home-screen flicks rose to ~38 ms GPU. `shots-all71-b64-swtest2.png` frame 8 (`t175`) still showed the **same translucent purple strip**
+    (`x=2..16` of 60 -> `~37–318 px`, width `~281 px`, `y=23..90` of 133 -> `~421–1647 px`), no app cards, scrambled top icons.
+    User confirmed still broken on panel. (Also note: `spesrun` counts from `launchd` startup ~47 s, so `75`/`80` opened Settings/SpesVideo at ~122/~127 s.)
+  - `all71lin` (`spesubwc=0`, linear screen buffers, on `b64-swtest2`, `shots-all71lin-b64.png`): frame 5 (`library2`) **still showed the purple
+    vertical strip** (two overlapping translucent purple rounded rectangles). So **neither the 5 frontend shortcuts nor `spesubwc=1`** is the sole cause.
+  - Note on `b64/names.txt`: hit the 7000-ENC cap at `t=164487` (~164 s, before `t175`). `b64` logs saved in `research/loop/peek/peek-b64/`.
+- **SAFARI / WEBKIT VIDEO (goal 1):**
+  - User observed: Safari videos are **black**, audio plays.
+  - `SpesVideo.app` ran in `b63-swtest` and `b64-swtest2` (`research/loop/peek/peek-b64/spesvideo.txt`): `AVPlayer` rainbow bars rendered cleanly;
+    `WKWebView` decoded frames (`file t=5.48 ready=4 640x360 frames=171 dropped=40 | no MSE` in `b63`; `115/40` in `b64`) but painted pure white (`b63`)
+    or `#234` slate background (`b64`) with no video shown.
+  - `metal.log` (`b61`, `b63`, `b64`): `com.apple.WebKit.GPU` (and `mediaserverd`, `SpringBoard`, `PosterBoard`, `chronod`) logged
+    `not listed in .../clients, .../clients.local or /var/db/negronimetal/clients: no Metal device`. (`/var/db/negronimetal/clients` does not exist.)
+- **HOME SCREEN FLASHING (goal 4):**
+  - `pipe errors 0xff0001` / `0xc20001` / `0xd60001` still appear on `spesubwc=1` runs. `all71` (based on `0195`) logs 6–127 `drawn while shown` per 5 s.
+- **IMPORTANT TOOLING NOTE:** `tools/spes-loop.py` line 55 calls `fastboot getvar product`, which violates the hard rule ("never run fastboot getvar").
+  This session booted directly via `fastboot -s <serial> boot IMAGE` after verifying `adb shell getprop ro.product.device` == `spes`.
 
-Guesses to test first (cheap, one root batch each, or env lines only):
-- (3) and maybe (2), (4): the frame-cost shortcuts of 2027-01-01 in NativeBridgeMetalFrontend.mm. A 284 px wide strip is the size of the
-  blur's small picture. In /private/var/db/negronimetal/env set SPES_SMALL_CUBE=0, then SPES_WALL=0, then SPES_LUMA_BOOST=1, one at a time. spesHold
-  (drops fills hidden under an opaque picture) has no switch of its own: spesOpaque==3 there was added last (b54). Also compare the older b53 behaviour.
-  For which draws a frame has: SPES_METAL_DRAWS=1 (names.txt), as in research/batch14/edit-b53.sh.
-- (4): `drawn while shown` in `SWEET FB: pace` (0195 only) and the unexplained display pipe error 0xff0001 with compression (all68lin.img is without).
+Guesses / next steps (untested):
+- (5) After user finishes logging in to Instagram: check if feed/reels/video/stories need `Instagram` in `NegroniMetal.bundle/clients.local` (and consider
+  implementing AMFI syscall `0x5a` in `sweet_amfi.c` later so `@rpath`/`@executable_path` works for all apps without rewriting).
+- (1) Add `com.apple.WebKit.GPU` (and check `mediaserverd` if needed) to `/System/Library/Extensions/NegroniMetal.bundle/clients.local` and re-test
+  `SpesVideo` `WKWebView` and Safari. Note iOS 16 iPhone `WKWebView` reports `no MSE` (no `ManagedMediaSource`).
+- (3) Ruled out all 5 frontend shortcuts and `spesubwc=1`. Remaining suspects: `m2v`/`turnip` (e.g. `0003` GMEM vs sysmem cost model, `turnip_tail_rows`),
+  `textureOnBuffer` adding `RenderTarget` to `ShaderRead` BGRA8 surfaces, `iosurfaceReadOnlyTextureAlignmentBytes = 16`, or `setVertexBytes` cache in
+  `frontend/0004` (`setVertexBufferOffset` doesn't clear `_vertexBytes[i]`).
+- (4) Compare `all68lin.img` / `all71lin` (no UBWC) on the panel vs `all71play` (`spesubwc=1`), and check `0194` vs `0195` (`drawn while shown`).
 
 How to work (phone plugged in; the user puts it into Fastboot with Power + Volume down when it hangs):
-- NEVER `fastboot getvar`. Only `fastboot boot IMAGE`, never flash. Check `adb shell getprop ro.product.device` is spes: a b4q phone is also used here.
-- Root change: tools/spes-root-batch.sh NAME EDIT.sh --write in OrangeFox (about 2.5 min; rollback line is printed). Start from userland/apps/edit-b60.sh;
+- NEVER `fastboot getvar` (including via `tools/spes-loop.py`!). Only `fastboot boot IMAGE`, never flash. Check `adb shell getprop ro.product.device` is spes: a b4q phone is also used here.
+- Root change: tools/spes-root-batch.sh NAME EDIT.sh --write in OrangeFox (about 1.5–2.5 min; rollback line is printed). Start from userland/apps/edit-b60.sh;
   the full history of edits is research/batch14/. The user allowed root changes and temporary boots without asking; batch them.
-- Test run: tools/spes-run-report.sh all69 (boots, unlocks, swipes, resets, pulls log, pictures research/loop/shots-all69.png, files in research/loop/peek; 4 min).
-- Kernel: research/gpu-buildtree/xnu (git, one commit a patch) -> xnu/patches/NNNN -> tools/kcheck.sh -> push -> `gh workflow run xnu.yml -R AdyaGMD/ios-spes
-  --ref games -f runner=macos-15` (6 min) -> tools/spes-auto-image.sh KERNEL NAME 140 70 "sweetnull=GeometryJump,spesapp spesubwc=1" with SPES_SCALE=3
+- Kernel: research/gpu-buildtree/xnu (git, one commit a patch; HEAD is `0196`, `52a2702`) -> xnu/patches/NNNN -> tools/kcheck.sh -> push -> `gh workflow run xnu.yml -R AdyaGMD/ios-spes
+  --ref games -f runner=macos-15` (6–7 min) -> tools/spes-auto-image.sh KERNEL NAME 140 70 "sweetnull=GeometryJump,spesapp spesubwc=1" with SPES_SCALE=3
   SPES_GPU_MHZ=1115 (0 0 instead of 140 70: play image). The boot line is full: no more arguments fit.
 - Metal: edit research/metal-build/src/..., tools/spes-front-patch.sh, then IP10_PIN=c0a451f METAL_BUILD_DIR=$PWD/research/metal-build bash
   tools/build-spes-metal-macos.sh research/ip10-c0a451f research/ios-flame research/metal2vulkan "$(xcrun --sdk iphoneos --show-sdk-path)"
