@@ -1,4 +1,17 @@
-# START HERE: handoff to the next agent, 2027-01-01 (15:33)
+# START HERE: handoff to the next agent, 2027-01-01 (15:39)
+
+Phone: root **b86-ubwc-unsafe** (rollback: `tools/spes-root-sync.py rollback research/spes-b86-ubwc-unsafe --write`), in OrangeFox
+recovery (`ro.product.device` == `spes`), running **`shim/out/spes-ios-graphics-all72.img`** (kernel `0197` `trust-surface-seed`, `spesubwc=1`, `spesauto=140`).
+Focus: **speed** (video playback + whole-iOS GPU work) in **hands-free** loops; visual fixes and right-side volume slider parked/dropped.
+Full resolution only (`1125x2436`: lowering it is "cheating" to the user). Target 17 ms a frame.
+
+Observed (2027-01-01 speed run `b86`, logs in `research/loop/` and `research/loop/peek/peek-b86/`):
+- **`b86-ubwc-unsafe`** (`all72.img`, `TU_DEBUG=noconform,sysmem` + `NEGRONIMETAL_POLICY=unsafe`):
+  - **Video record (`AVPlayer` 720p + `WKWebView` 360p)**: **`5.18–5.51 ms` GPU**, **`285 f / 5,017 ms (56.8 fps!)`**, **`275/285` (96.5%) 1-vsync**, `WKWebView` **`0/241` dropped for 12 s**, `24/406` total; `shots-all72-b86.png` crisp RGB on both players.
+  - **Home Screen**: GPU mean identical (**`16.34 ms`** vs `b83`'s `16.32 ms`), `952 f` / `23.7 fps` (fewer flicks/subs in window: `100–140` vs `129–186`). `unsafe` policy is not worth dropping isolation for -> revert to safe default `compositor` policy in `b87`.
+- Next: **`m2v/0011-spes-ycbcr-nv12-2x2.patch`** (2×2 pixels/thread, separable 1:3/3:1 chroma filter, zero branches, 4× fewer workgroups & shape loads) to make 1080p video fast across all of iOS (`b83` `YCbCrConvertNv12` still took `~3.0 ms` per `640x360` dispatch).
+
+# Previous handoff, 2027-01-01 (15:33)
 
 Phone: root **b85-ubwc-gmem** (rollback: `tools/spes-root-sync.py rollback research/spes-b85-ubwc-gmem --write`), in OrangeFox
 recovery (`ro.product.device` == `spes`), running **`shim/out/spes-ios-graphics-all72.img`** (kernel `0197` `trust-surface-seed`, `spesubwc=1`, `spesauto=140`).
