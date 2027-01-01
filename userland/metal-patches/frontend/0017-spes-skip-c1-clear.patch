@@ -1,0 +1,77 @@
+spes: skip redundant memoryless c1 clear when first c1 draw is PBGRAXm_TatcA2S1Xhf covering all c1 scissors
+
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -908,6 +908,7 @@
+ };
+ static std::atomic<uint64_t> gSpesHeld{0},gSpesHidden{0},gSpesLoadSkip{0};
+ static std::atomic<uint64_t> gSpesNoBox{0},gSpesNoInst{0},gSpesBarDrop{0},gSpesLazySkip{0};
++static std::atomic<uint64_t> gSpesC1Skip{0};
+ static bool spesFastBar() {
+  static const bool on=[]{const char *v=getenv("SPES_FAST_BAR");return v && *v=='1';}();
+  return on;
+@@ -965,6 +966,7 @@
+ @interface NBRenderEncoder : NBEncoder {
+  @public
+- NmbRenderPassDescriptor _pass;bool _again,_odd,_second,_spesDrew,_spesDrop,_spesLazy;   // what the pass was begun with; may be begun again; state not kept in _now; second attachment used; a draw was issued; dropped tiny bar blur pass; deferred post-bar pass
++ NmbRenderPassDescriptor _pass;bool _again,_odd,_second,_spesDrew,_spesDrop,_spesLazy,_spesC1Cleared;   // what the pass was begun with; may be begun again; state not kept in _now; second attachment used; a draw was issued; dropped tiny bar blur pass; deferred post-bar pass; c1 cleared by TatcA2S1Xhf
++ MTLScissorRect _spesC1Clip;
+  uint64_t _spesW,_spesH;int _spesLoad0,_spesStore0;
+  int _wall;                                   // 0: no, 1: the pass's first draws are looked at
+  bool _wallHolding;
+@@ -1056,7 +1058,7 @@
+  const std::string pipe=spesPipe;
+  for(const SpesWallDraw &h:held) {
+   if(spesDrawsFile())spesPipe=h.state.pipeline.spesName?h.state.pipeline.spesName.UTF8String:"?";
+-  if(h.state.pipeline.spesSecond)_second=true;
++  [self spesNoteSecond:h.state.pipeline scissor:h.state.scissor scissorSet:h.state.scissorSet];
+   [self spesApply:h.state];
+   if(![self spesIssue:h.draw])noteSkipped([@"held draw: " stringByAppendingString:lastError()],true);
+  }
+@@ -1275,12 +1277,27 @@
+  _wallHolding=!_wallGoal.empty();
+  static uint64_t passes=0;
+  if(++passes%1500==0)NBLOG(@"native-metal: wallpaper kept: used %llu, broken off %llu, made %llu, state %d; small colour tables %llu, not %llu; fills held %llu hidden %llu loadskip %llu",(unsigned long long)gWall.used,(unsigned long long)gWall.broken,(unsigned long long)gWall.made,gWall.state,(unsigned long long)gSpesSmall.load(),(unsigned long long)gSpesSmallNot.load(),(unsigned long long)gSpesHeld.load(),(unsigned long long)gSpesHidden.load(),(unsigned long long)gSpesLoadSkip.load());
+- if(passes%1500==0)NBLOG(@"native-metal: spes diag: nobox %llu noinst %llu bardrop %llu lazyskip %llu",(unsigned long long)gSpesNoBox.load(),(unsigned long long)gSpesNoInst.load(),(unsigned long long)gSpesBarDrop.load(),(unsigned long long)gSpesLazySkip.load());
++ if(passes%1500==0)NBLOG(@"native-metal: spes diag: nobox %llu noinst %llu bardrop %llu lazyskip %llu c1skip %llu",(unsigned long long)gSpesNoBox.load(),(unsigned long long)gSpesNoInst.load(),(unsigned long long)gSpesBarDrop.load(),(unsigned long long)gSpesLazySkip.load(),(unsigned long long)gSpesC1Skip.load());
++}
++- (void)spesNoteSecond:(NBRenderPipeline *)p scissor:(MTLScissorRect)sc scissorSet:(BOOL)scSet {
++ if(!p || !p.spesSecond)return;
++ if(!_second) {
++  _second=true;
++  const char *name=p.spesName.UTF8String;
++  if(_again && name && strstr(name,"PBGRAXm_TatcA2S1Xhf") && scSet &&
++     (!_viewportSet || (_viewport.originX<=0 && _viewport.originY<=0 && _viewport.originX+_viewport.width>=_spesW && _viewport.originY+_viewport.height>=_spesH))) {
++   _spesC1Cleared=true;_spesC1Clip=sc;
++  }
++ } else if(_spesC1Cleared) {
++  if(!scSet || sc.x<_spesC1Clip.x || sc.y<_spesC1Clip.y ||
++     sc.x+sc.width>_spesC1Clip.x+_spesC1Clip.width || sc.y+sc.height>_spesC1Clip.y+_spesC1Clip.height)_spesC1Cleared=false;
++ }
+ }
+ - (void)endEncoding {
+  if(_spesDrop || _spesLazy)return;
+  [self spesWallBreak];[self spesWallLearn];[self spesFlush];
+  if(!_second && self.handle && spesWallOn())nmb_render_color_unused(self.handle,1);
++ else if(_spesC1Cleared && self.handle && spesWallOn()){nmb_render_color_unused(self.handle,0x101);gSpesC1Skip++;}
+  [super endEncoding];
+ }
+ // NegroniMetal (Chlorophyll docs/FIXES.md "Black or grey wallpaper", MIT): one refused draw failed the whole command buffer, so the rest of
+@@ -1571,7 +1587,7 @@
+  [self spesSum:SpesDraw{t,s,n,nil,MTLIndexTypeUInt16,0,0}];
+  if([self spesWall:SpesDraw{t,s,n,nil,MTLIndexTypeUInt16,0,0} instances:b?0:i])return;
+  if([self spesHold:SpesDraw{t,s,n,nil,MTLIndexTypeUInt16,0,0} instances:b?0:i])return;
+- if(_pipeline.spesSecond)_second=true;
++ [self spesNoteSecond:_pipeline scissor:_scissor scissorSet:_scissorSet];
+  [self spesMatrix];[self spesDraw:(unsigned)n];
+  _spesDrew=true;
+  if(!nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b))noteSkipped([@"drawPrimitives: " stringByAppendingString:lastError()],true);
+@@ -1595,7 +1611,7 @@
+  [self spesSum:SpesDraw{t,0,n,(NBBuffer *)b,k,o,v}];
+  if([self spesWall:SpesDraw{t,0,n,(NBBuffer *)b,k,o,v} instances:bi?0:i])return;
+  if([self spesHold:SpesDraw{t,0,n,(NBBuffer *)b,k,o,v} instances:bi?0:i])return;
+- if(_pipeline.spesSecond)_second=true;
++ [self spesNoteSecond:_pipeline scissor:_scissor scissorSet:_scissorSet];
+  [self spesMatrix];[self spesDraw:(unsigned)n];
+  _spesDrew=true;
+  if(!nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi))

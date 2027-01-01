@@ -1,0 +1,13 @@
+spes: skip LoadAction::Clear (as well as Load) when color index 0x100 signals full-screen opaque overwrite
+
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3289,7 +3289,7 @@
+             if index == 0x100 {
+                 // spes: first opaque draw covers attachment 0 whole; skip LOAD without CLEAR.
+                 if let Some(Some(color)) = layout.colors.get_mut(0) {
+-                    if color.load == LoadAction::Load {
++                    if color.load == LoadAction::Load || color.load == LoadAction::Clear {
+                         color.load = LoadAction::DontCare;
+                     }
+                 }

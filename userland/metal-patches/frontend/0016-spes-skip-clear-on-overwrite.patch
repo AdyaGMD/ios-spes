@@ -1,0 +1,26 @@
+spes: also skip MTLLoadActionClear when the first opaque draw or kept wallpaper covers 1125x2436
+
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -1253,6 +1253,12 @@
+  if(picture)for(const SpesWallDraw &h:_held)if(h.state.pipeline.spesOpaque==2 && h.draw.count==6 && h.state.texture[3]){model=&h;break;}
+  if(!model){[self spesWallBreak];return true;}
+  SpesState st=model->state;st.texture[3]=(NBTexture *)picture;st.vertex[1].buffer=(NBBuffer *)quad;st.vertex[1].offset=0;
++ if(!_spesDrew && _again && (_pass.colors[0].load==MTLLoadActionLoad || _pass.colors[0].load==MTLLoadActionClear) &&
++    (!_scissorSet || (_scissor.x==0 && _scissor.y==0 && _scissor.width>=1125 && _scissor.height>=2436)) &&
++    (!_viewportSet || (_viewport.originX<=0 && _viewport.originY<=0 && _viewport.originX+_viewport.width>=1125 && _viewport.originY+_viewport.height>=2436))) {
++  nmb_render_color_unused(self.handle,0x100);
++  gSpesLoadSkip++;
++ }
+  [self spesApply:st];
+  if(spesDrawsFile()){spesCount++;spesDraws+=" 6v KEPT wallpaper\n";}
+  _spesDrew=true;
+@@ -1377,7 +1383,7 @@
+   if(scissorOk && box[0]<=fx0 && box[1]<=fy0 && box[2]>=fx1 && box[3]>=fy1){gSpesHidden++;_fills.erase(_fills.begin()+(long)i);}else i++;
+  }
+  if(kind!=1 || _fills.size()>=8){
+-  if(!_spesDrew && _again && _fills.empty() && _pass.colors[0].load==MTLLoadActionLoad &&
++  if(!_spesDrew && _again && _fills.empty() && (_pass.colors[0].load==MTLLoadActionLoad || _pass.colors[0].load==MTLLoadActionClear) &&
+      box[0]<=0 && box[1]<=0 && box[2]>=1125 && box[3]>=2436 &&
+      (!_scissorSet || (_scissor.x==0 && _scissor.y==0 && _scissor.width>=1125 && _scissor.height>=2436)) &&
+      (!_viewportSet || (_viewport.originX<=0 && _viewport.originY<=0 && _viewport.originX+_viewport.width>=1125 && _viewport.originY+_viewport.height>=2436))) {

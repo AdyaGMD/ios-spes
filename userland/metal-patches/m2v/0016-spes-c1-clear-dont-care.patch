@@ -1,0 +1,17 @@
+spes: skip memoryless LoadAction::Clear on color attachment 1 when 0x101 signals TatcA2S1Xhf covers all c1 draws
+
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3293,6 +3293,12 @@
+                         color.load = LoadAction::DontCare;
+                     }
+                 }
++            } else if index == 0x101 {
++                if let Some(Some(color)) = layout.colors.get_mut(1) {
++                    if color.memoryless && color.load == LoadAction::Clear {
++                        color.load = LoadAction::DontCare;
++                    }
++                }
+             } else if let Some(Some(color)) = layout.colors.get_mut(index) {
+                 if color.memoryless && color.load == LoadAction::Clear {
+                     color.load = LoadAction::DontCare;

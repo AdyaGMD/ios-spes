@@ -1,0 +1,18 @@
+spes: SPES_FAST_CLEAR=1 skips separate ReachClears render-pass+barriers when left_out is empty (clears stay in-pass)
+
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3639,7 +3639,12 @@
+         }
+         let clears = Clears::plan(&clears)?;
+         let bounded = tiles.as_ref().map(|tiles| (&dont_care, tiles));
+-        let reach_clears = ReachClears::plan(&device, &layout, called, &left_out, bounded)?;
++        let fast_clear = std::env::var("SPES_FAST_CLEAR").as_deref() == Ok("1");
++        let reach_clears = if fast_clear && left_out.is_empty() {
++            None
++        } else {
++            ReachClears::plan(&device, &layout, called, &left_out, bounded)?
++        };
+         // An attachment the reach clear covers loads in the pass: that clear holds the render
+         // area too, and a pass's own clear on a device that renders through Metal (MoltenVK)
+         // reaches the whole attachment where the pass has no draw (`clear_reach.rs`). The pass
