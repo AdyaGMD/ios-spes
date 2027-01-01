@@ -114,10 +114,18 @@ Observed (2027-01-01 speed runs `b93`–`b111`, logs in `research/loop/` and pee
 - **`b120-gd-fastclear`** (`all75.img`, `b118` `NegroniMetal` `0860c7a4...`, `SPES_FAST_BAR=1 SPES_FAST_CLEAR=1`, `shots-all75-b120-gd-fastclear.png` crisp):
   - Rock-solid **`233–240 f/5 s`** (**`180` `1v`, `59–60` `2v`, `0–1` `3v`, `0` `4v`** — exact `1-1-1-1-2` beat!), `GPU worked 3.7 ms`, `uche-mem-latency 524.8 M`, `uche-read-tp 0.1 M`, `rp1 dr3 kpx2676` **`3,229 us`**, `rp2 dr4 kpx5352` **`3,266 us`**, `c1skip 317`.
   - `TR b1`: `v=55, f=42, busy=0` — every single `f` landed at `v + 7.0..8.5 ms` (`fFlipCount < fVsyncCount`, so `swapPending` returned `done`).
-- **Next**: build **`kernel 0201`** (`spessnap_ms`, default `0`) so `fEager` waits `0..spessnap_ms` near end of vsync (`f` lands at `v_next + 0.0 ms`, keeping `fFlipCount == fVsyncCount` locked like `b115`'s `279 f/5 s` without `b114`'s `drawn while shown` penalty!).
-- **Next steps to hit 300/300 in GD and 60 fps on Home/Library**:
-  - GD: eliminate the alternating `rp2 dr4 kpx5352` (`ENC 7` materializing on odd frames) and reduce the linear 90°-rotated `2436×1125` (`bpr 9984`) read/write cost (`rb-stall-cwrite 270 M`, `uche-mem-latency 505 cy`) — e.g., UBWC/tiled drawable or avoiding 90° linear sampling.
-  - Home/Library: `rp5` (`14.3 ms`) is already `< 16.67 ms`; `rp12` (`20–23 ms`, `4.56` full screens/frame) is GPU-bound in `TcmaA2LlnXhf` (`482 Mpx`), `TimgBvcmA2Xhfn_Isrc` (`200 Mpx`), and `2d-px` (`3.53 M/frame`). Also consider defaulting `spesgpucensus` to `0` in a future kernel patch (`0199`).
+- **`b121-gd-snap10`** (`all78-snap10.img` = `kernel 0201`, `spessnap_ms=10`, `b120` root, `shots-all78-b121-gd-snap10.png` crisp):
+  - **`228–251 f/5 s`** (`168–204` `1v`, `44–58` `2v`, `2–13` `3v`, `0` `4v`), `TR b1` `f-v p50 = 1.1 ms`, `busy = 43–45`.
+  - **Root cause found for `+1.08 ms` GPU regression in `b121`**: `peek-b121/metal.log` showed **`fills held 389 hidden 241 loadskip 102` (`+0` delta from `passes 1500` to `3000`!)**, `nobox 842` (`+0`), `noinst 0` (`+0`), `draw_states_recorded +7,335` (`+1,896` vs `b120`), `3d-px 2,010 → 3,310 M (+65%)`, `sp-stall-rb 238 → 1,203 M (5×)`, `fs-alu 5,541 → 8,134 M` (`fs-alu16`, `tp-px`, `blended` all unchanged!), `GPU worked 3.79 → 4.87 ms`, `rp1/rp2 ctc 3.2 → 5.7 ms`.
+  - Checked all `peek-b1*`: the **same** `0`-delta `fills held` drop occurred intermittently in **`b100` (`405`), `b106` (`359`), `b109b` (`267`), and `b121` (`389`)** — so **`b106` was NOT caused by `NEGRONIMETAL_POLICY=unsafe`!** Even with `fills held` dead (`4.87 ms` GPU), `spessnap_ms=10` beat `b109b` (`180 f/5 s`) by **`+50–71 f/5 s`**.
+- **`b122-gd-snap10`** (`all78-snap10.img` = `kernel 0201`, `spessnap_ms=10`, exact same `b120` root, `shots-all78-b122-gd-snap10.png` crisp):
+  - **WITH `fills held` active (`GPU worked = 3,635 us`, `3d-px = 2,043–2,102 M`, `sp-stall-rb = 224–272 M`, `uche-mem-latency = 532.8 M`)**:
+  - **`pace` jumped to `224–268 f/5 s` (`mean 238.0` vs `b120` `234.1`, `1v mean 174.7 → 200.1`, peak `248` `1v` = `92.5%`!, `2v mean 54.4 → 17.1` = `3.2×` lower!)**, `polls busy = 601–785` (vs `b120` `13–35`).
+  - **`TR block 1` hit `34 f in 33 v` (`100.0%` locked 60.0 fps, `0` gaps > 20 ms!)**: `f-v: 0.0..0.1 ms`, `n-v: p50=8.8 ms`, `e-v: p50=9.9 ms`, `g-v: p50=12.7 ms`, `busy=99`.
+  - **Remaining cause of `3v mean = 19.3` (vs `b120` `4.5`)**: `IOTimerEventSource` vsync jitter is **`14.8..18.4 ms` (`std=0.59 ms`)**; in `block 0`, a `18.4 → 15.1 ms` swing drifted `n-v` from `8.8 → 13.6 ms` until `g245` landed at `v6319 + 0.3 ms` (un-snapped), triggering a `49.5 ms` (`3v`) stall before `d245` woke.
+- **Next**:
+  1. Tighten `sweetfb_hz=60` vsync timer / test `spessnap_ms` + add 1-line `NBLOG` diagnostic in `NegroniMetal` for (a) intermittent `PBGRAXm_A2Xhf` `spesOpaque==0` (`b106`/`b109b`/`b121`), and (b) why `c1skip` stopped growing after `passes 1500` on Home/Library (`b117` `200→204`, `b119` `222→223`) while `2d-px` remains `3.03–3.76 M/f` (`2d-alive 0.93–1.29 M/f` ≈ `0.83–1.16 ms/f`).
+  2. Home/Library: `b119` `rp5` (`14.19 ms`) is `<16.67 ms` and `b118` App Switcher `rp1 dr8` is `15.68 ms` (`293–296 f/5 s`); `rp6 dr73 kpx5416` (`21.78 ms`) and `rp12 dr116 kpx8761` (`22.46 ms`) remain `+5.1–5.8 ms` over budget.
 
 # Previous handoff, 2027-01-01 (16:45)
 
