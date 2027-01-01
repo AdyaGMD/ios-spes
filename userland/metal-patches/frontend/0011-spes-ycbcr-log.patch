@@ -1,0 +1,15 @@
+spes: log first 16 YCbCr IOSurface texture parameters
+
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -362,6 +362,10 @@
+   static std::atomic<unsigned> told{0};
+   if(told++<12)NBLOG(@"native-metal: screen-sized surface rows %lu%s usage %lu: %s",(unsigned long)row,packed?" compressed":"",(unsigned long)d.usage,handle?"made":"refused");
+  }
++ if(ycbcr) {
++  static std::atomic<unsigned> ytold{0};
++  if(ytold++<16)NBLOG(@"native-metal: ycbcr fmt=%lu %lux%lu plane=%u pix=%08x off=%lu row=%lu coff=%llu cbpr=%llu -> %s",(unsigned long)d.pixelFormat,(unsigned long)d.width,(unsigned long)d.height,ycbcr->plane,ycbcr->pixel_format,(unsigned long)offset,(unsigned long)row,(unsigned long long)ycbcr->chroma_offset,(unsigned long long)ycbcr->chroma_bytes_per_row,handle?"ok":"refused");
++ }
+  if(!handle){NBLOG(@"native-metal: texture over buffer refused: %@",lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+  texture.buffer=buffer;texture.offset=offset;texture.rowBytes=row;return texture;

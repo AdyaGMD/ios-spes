@@ -1,0 +1,172 @@
+diff --git a/crates/metal2vulkan-runtime/src/owned_kernel.rs b/crates/metal2vulkan-runtime/src/owned_kernel.rs
+index 3ae7035..0412940 100644
+--- a/crates/metal2vulkan-runtime/src/owned_kernel.rs
++++ b/crates/metal2vulkan-runtime/src/owned_kernel.rs
+@@ -76,7 +76,7 @@ pub(super) enum OwnedModule {
+     /// planes into its image (`ycbcr.rs`), which it binds as a storage image: converted values,
+     /// or (`YCbCrOutput::Codes`) the packed codes.
+     YCbCrConvert(YCbCrOutput),
+-    YCbCrConvertNv12,
++    YCbCrConvertNv12(YCbCrOutput),
+     /// `bind::two_plane_texels_module`: a heap's two-plane extended-range texture's texels moved
+     /// between its image and its two planes in the heap's bytes (`texture/heap_two_planes.rs`).
+     TwoPlaneTexels,
+@@ -130,7 +130,7 @@ impl OwnedModule {
+     /// The module's storage-image bindings, which come after its sampled images.
+     fn storage_images(self) -> u32 {
+         match self {
+-            OwnedModule::YCbCrConvert(_) | OwnedModule::YCbCrConvertNv12 | OwnedModule::YCbCrWrite => 1,
++            OwnedModule::YCbCrConvert(_) | OwnedModule::YCbCrConvertNv12(_) | OwnedModule::YCbCrWrite => 1,
+             OwnedModule::ExtendedShadowLoad(_) => 2,
+             _ => 0,
+         }
+@@ -214,9 +214,9 @@ impl OwnedModule {
+                         .map_err(Error::Compile)?;
+                 Ok((module.spirv.to_vec(), 2, 0))
+             }
+-            OwnedModule::YCbCrConvertNv12 => {
++            OwnedModule::YCbCrConvertNv12(output) => {
+                 let module =
+-                    metal2vulkan::bind::ycbcr_convert_nv12_module(device.compile_device())
++                    metal2vulkan::bind::ycbcr_convert_nv12_module(device.compile_device(), output)
+                         .map_err(Error::Compile)?;
+                 Ok((module.spirv.to_vec(), 2, 0))
+             }
+@@ -340,7 +340,7 @@ pub(super) struct OwnedKernels {
+     index_rewrites: HashMap<(RewriteProgram, RewritePhase), OwnedKernel>,
+     rotate_texels: Option<OwnedKernel>,
+     ycbcr_converts: HashMap<YCbCrOutput, OwnedKernel>,
+-    ycbcr_convert_nv12: Option<OwnedKernel>,
++    ycbcr_convert_nv12s: HashMap<YCbCrOutput, OwnedKernel>,
+     two_plane_texels: Option<OwnedKernel>,
+     plane_bytes_copy: Option<OwnedKernel>,
+     ycbcr_write: Option<OwnedKernel>,
+@@ -373,7 +373,6 @@ impl OwnedKernels {
+             self.two_plane_texels,
+             self.plane_bytes_copy,
+             self.ycbcr_write,
+-            self.ycbcr_convert_nv12,
+             self.tiled_texels,
+             self.capture_assembly,
+             self.tile_reach,
+@@ -385,6 +384,7 @@ impl OwnedKernels {
+         .chain(self.mipmap_filters.values().copied())
+         .chain(self.index_rewrites.values().copied())
+         .chain(self.ycbcr_converts.values().copied())
++        .chain(self.ycbcr_convert_nv12s.values().copied())
+         .chain(self.unused_bits.values().copied())
+         .chain(self.compressed_blits.values().copied())
+         .chain(self.extended_shadow_loads.values().copied())
+@@ -402,6 +402,7 @@ impl OwnedKernels {
+                 self.index_rewrites.get(&(program, phase)).copied()
+             }
+             OwnedModule::YCbCrConvert(output) => self.ycbcr_converts.get(&output).copied(),
++            OwnedModule::YCbCrConvertNv12(output) => self.ycbcr_convert_nv12s.get(&output).copied(),
+             OwnedModule::UnusedBits(form, words) => self.unused_bits.get(&(form, words)).copied(),
+             OwnedModule::CompressedBlit(rule) => self.compressed_blits.get(&rule).copied(),
+             OwnedModule::ExtendedShadowLoad(form) => self.extended_shadow_loads.get(&form).copied(),
+@@ -422,6 +423,9 @@ impl OwnedKernels {
+             OwnedModule::YCbCrConvert(output) => {
+                 self.ycbcr_converts.insert(output, kernel);
+             }
++            OwnedModule::YCbCrConvertNv12(output) => {
++                self.ycbcr_convert_nv12s.insert(output, kernel);
++            }
+             OwnedModule::UnusedBits(form, words) => {
+                 self.unused_bits.insert((form, words), kernel);
+             }
+@@ -457,6 +461,7 @@ impl OwnedKernels {
+             OwnedModule::MipmapFilter(_)
+             | OwnedModule::IndexRewrite(..)
+             | OwnedModule::YCbCrConvert(_)
++            | OwnedModule::YCbCrConvertNv12(_)
+             | OwnedModule::UnusedBits(..)
+             | OwnedModule::CompressedBlit(_)
+             | OwnedModule::ExtendedShadowLoad(_)
+@@ -469,7 +474,6 @@ impl OwnedKernels {
+             OwnedModule::TwoPlaneTexels => &mut self.two_plane_texels,
+             OwnedModule::PlaneBytesCopy => &mut self.plane_bytes_copy,
+             OwnedModule::YCbCrWrite => &mut self.ycbcr_write,
+-            OwnedModule::YCbCrConvertNv12 => &mut self.ycbcr_convert_nv12,
+             OwnedModule::TiledTexels => &mut self.tiled_texels,
+             OwnedModule::CaptureAssembly => &mut self.capture_assembly,
+             OwnedModule::TileReach => &mut self.tile_reach,
+diff --git a/crates/metal2vulkan-runtime/src/ycbcr.rs b/crates/metal2vulkan-runtime/src/ycbcr.rs
+index 03ad85f..b85df05 100644
+--- a/crates/metal2vulkan-runtime/src/ycbcr.rs
++++ b/crates/metal2vulkan-runtime/src/ycbcr.rs
+@@ -454,13 +454,12 @@ impl YCbCrConversion {
+             && at.is_multiple_of(align)
+             && bytes_in.start.saturating_add(held) <= source_len;
+         let shape = YCbCrConvertModule::shape(planes);
+-        let nv12_fast = planes.codes.output == metal2vulkan::bind::YCbCrOutput::Converted
+-            && planes.codes.bytes == 1
++        let nv12_fast = planes.codes.bytes == 1
+             && !planes.codes.packed
+             && planes.codes.bits == 8
+             && ((planes.luma[0] | planes.luma[1] | planes.chroma[0] | planes.chroma[1]) & 3) == 0;
+         let kernel = device.owned_kernel(if nv12_fast {
+-            OwnedModule::YCbCrConvertNv12
++            OwnedModule::YCbCrConvertNv12(planes.codes.output)
+         } else {
+             OwnedModule::YCbCrConvert(planes.codes.output)
+         })?;
+diff --git a/crates/metal2vulkan/src/bind/ycbcr_convert.rs b/crates/metal2vulkan/src/bind/ycbcr_convert.rs
+index b17c24a..496d10f 100644
+--- a/crates/metal2vulkan/src/bind/ycbcr_convert.rs
++++ b/crates/metal2vulkan/src/bind/ycbcr_convert.rs
+@@ -711,9 +711,9 @@ fn typed_module(output: YCbCrOutput, nv12_fast: bool) -> BResult<TypedModule> {
+         format,
+     }))?;
+     let image = b.resource(IMAGE, StorageClass::UniformConstant, image_ty)?;
+-    let knots = match output {
+-        YCbCrOutput::Srgb => Some(knots_table(&mut b, u32_)?),
+-        YCbCrOutput::Converted | YCbCrOutput::Codes => None,
++    let knots = match (output, nv12_fast) {
++        (YCbCrOutput::Srgb, false) => Some(knots_table(&mut b, u32_)?),
++        _ => None,
+     };
+     let shape = words_buffer(&mut b, SHAPE, u32_)?;
+     let bytes = words_buffer(&mut b, BYTES, u32_)?;
+@@ -1007,7 +1007,24 @@ fn typed_module(output: YCbCrOutput, nv12_fast: bool) -> BResult<TypedModule> {
+                         None => v,
+                     };
+                     let v = f.convert(ConvOp::ConvertUToF, v, f32_)?;
+-                    channels.push(f.binary(BinOp::FMul, v, step)?);
++                    let c_val = f.binary(BinOp::FMul, v, step)?;
++                    let c_val = if nv12_fast && output == YCbCrOutput::Srgb {
++                        // SPES: replace 2 KiB Private knots table with direct sRGB transfer decode.
++                        let thresh = scalar(f, f32_, u64::from(0.04045f32.to_bits()))?;
++                        let inv1292 = scalar(f, f32_, u64::from((1.0f32 / 12.92f32).to_bits()))?;
++                        let off = scalar(f, f32_, u64::from(0.055f32.to_bits()))?;
++                        let inv1055 = scalar(f, f32_, u64::from((1.0f32 / 1.055f32).to_bits()))?;
++                        let exp = scalar(f, f32_, u64::from(2.4f32.to_bits()))?;
++                        let lo = f.binary(BinOp::FMul, c_val, inv1292)?;
++                        let hi_base = f.binary(BinOp::FAdd, c_val, off)?;
++                        let hi_base = f.binary(BinOp::FMul, hi_base, inv1055)?;
++                        let hi = f.glsl(GlslOp::Pow, &[hi_base, exp])?;
++                        let is_lo = f.binary(BinOp::FOrdLessThanEqual, c_val, thresh)?;
++                        f.select(is_lo, lo, hi)?
++                    } else {
++                        c_val
++                    };
++                    channels.push(c_val);
+                 }
+                 channels.push(scalar(f, f32_, u64::from(1.0f32.to_bits()))?);
+                 f.composite_construct(texel_ty, &channels)?
+@@ -1060,9 +1077,12 @@ pub fn ycbcr_convert_module(
+ }
+ 
+ /// SPES: branchless zero-UDiv conversion kernel for 8-bit unpacked planes with 4-byte-aligned
+-/// offsets and rows (`YCbCrOutput::Converted`, e.g. NV12 `420f`/`420v`).
+-pub fn ycbcr_convert_nv12_module(device: &Device) -> Result<YCbCrConvertModule, Error> {
+-    build_ycbcr_convert_module(device, YCbCrOutput::Converted, true)
++/// offsets and rows (e.g. NV12 `420f`/`420v`, for Converted, Srgb without knots table, and Codes).
++pub fn ycbcr_convert_nv12_module(
++    device: &Device,
++    output: YCbCrOutput,
++) -> Result<YCbCrConvertModule, Error> {
++    build_ycbcr_convert_module(device, output, true)
+ }
+ 
+ fn build_ycbcr_convert_module(
