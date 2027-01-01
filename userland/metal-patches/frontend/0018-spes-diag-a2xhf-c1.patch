@@ -1,0 +1,68 @@
+spes: log diagnostics for intermittent A2Xhf opaque=0 and c1skip misses
+
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -908,7 +908,7 @@
+ };
+ static std::atomic<uint64_t> gSpesHeld{0},gSpesHidden{0},gSpesLoadSkip{0};
+ static std::atomic<uint64_t> gSpesNoBox{0},gSpesNoInst{0},gSpesBarDrop{0},gSpesLazySkip{0};
+-static std::atomic<uint64_t> gSpesC1Skip{0};
++static std::atomic<uint64_t> gSpesC1Skip{0},gSpesC1Unused{0},gSpesC1Other{0},gSpesC1Esc{0},gSpesC1NoSc{0},gSpesA2Zero{0},gSpesHoldZero{0};
+ static bool spesFastBar() {
+  static const bool on=[]{const char *v=getenv("SPES_FAST_BAR");return v && *v=='1';}();
+  return on;
+@@ -1277,26 +1277,32 @@
+  _wallHolding=!_wallGoal.empty();
+  static uint64_t passes=0;
+  if(++passes%1500==0)NBLOG(@"native-metal: wallpaper kept: used %llu, broken off %llu, made %llu, state %d; small colour tables %llu, not %llu; fills held %llu hidden %llu loadskip %llu",(unsigned long long)gWall.used,(unsigned long long)gWall.broken,(unsigned long long)gWall.made,gWall.state,(unsigned long long)gSpesSmall.load(),(unsigned long long)gSpesSmallNot.load(),(unsigned long long)gSpesHeld.load(),(unsigned long long)gSpesHidden.load(),(unsigned long long)gSpesLoadSkip.load());
+- if(passes%1500==0)NBLOG(@"native-metal: spes diag: nobox %llu noinst %llu bardrop %llu lazyskip %llu c1skip %llu",(unsigned long long)gSpesNoBox.load(),(unsigned long long)gSpesNoInst.load(),(unsigned long long)gSpesBarDrop.load(),(unsigned long long)gSpesLazySkip.load(),(unsigned long long)gSpesC1Skip.load());
++ if(passes%1500==0)NBLOG(@"native-metal: spes diag: nobox %llu noinst %llu bardrop %llu lazyskip %llu c1skip %llu c1u %llu c1o %llu c1e %llu c1ns %llu a2z %llu h0 %llu",(unsigned long long)gSpesNoBox.load(),(unsigned long long)gSpesNoInst.load(),(unsigned long long)gSpesBarDrop.load(),(unsigned long long)gSpesLazySkip.load(),(unsigned long long)gSpesC1Skip.load(),(unsigned long long)gSpesC1Unused.load(),(unsigned long long)gSpesC1Other.load(),(unsigned long long)gSpesC1Esc.load(),(unsigned long long)gSpesC1NoSc.load(),(unsigned long long)gSpesA2Zero.load(),(unsigned long long)gSpesHoldZero.load());
+ }
+ - (void)spesNoteSecond:(NBRenderPipeline *)p scissor:(MTLScissorRect)sc scissorSet:(BOOL)scSet {
+  if(!p || !p.spesSecond)return;
++ const char *name=p.spesName?p.spesName.UTF8String:"?";
+  if(!_second) {
+   _second=true;
+-  const char *name=p.spesName.UTF8String;
+-  if(_again && name && strstr(name,"PBGRAXm_TatcA2S1Xhf") && scSet &&
++  if(_again && strstr(name,"PBGRAXm_TatcA2S1Xhf") && scSet &&
+      (!_viewportSet || (_viewport.originX<=0 && _viewport.originY<=0 && _viewport.originX+_viewport.width>=_spesW && _viewport.originY+_viewport.height>=_spesH))) {
+    _spesC1Cleared=true;_spesC1Clip=sc;
++  } else if(_again) {
++   if(!scSet)gSpesC1NoSc++;else gSpesC1Other++;
++   static unsigned n=0;if(n++<8)NBLOG(@"native-metal: c1 other first %s sc=%d (%lu,%lu,%lux%lu) sz=%llux%llu",name,(int)scSet,(unsigned long)sc.x,(unsigned long)sc.y,(unsigned long)sc.width,(unsigned long)sc.height,(unsigned long long)_spesW,(unsigned long long)_spesH);
+   }
+  } else if(_spesC1Cleared) {
+   if(!scSet || sc.x<_spesC1Clip.x || sc.y<_spesC1Clip.y ||
+-     sc.x+sc.width>_spesC1Clip.x+_spesC1Clip.width || sc.y+sc.height>_spesC1Clip.y+_spesC1Clip.height)_spesC1Cleared=false;
++     sc.x+sc.width>_spesC1Clip.x+_spesC1Clip.width || sc.y+sc.height>_spesC1Clip.y+_spesC1Clip.height){
++   _spesC1Cleared=false;gSpesC1Esc++;
++   static unsigned n=0;if(n++<8)NBLOG(@"native-metal: c1 esc %s sc=%d (%lu,%lu,%lux%lu) clip=(%lu,%lu,%lux%lu)",name,(int)scSet,(unsigned long)sc.x,(unsigned long)sc.y,(unsigned long)sc.width,(unsigned long)sc.height,(unsigned long)_spesC1Clip.x,(unsigned long)_spesC1Clip.y,(unsigned long)_spesC1Clip.width,(unsigned long)_spesC1Clip.height);
++  }
+  }
+ }
+ - (void)endEncoding {
+  if(_spesDrop || _spesLazy)return;
+  [self spesWallBreak];[self spesWallLearn];[self spesFlush];
+- if(!_second && self.handle && spesWallOn())nmb_render_color_unused(self.handle,1);
++ if(!_second && self.handle && spesWallOn()){nmb_render_color_unused(self.handle,1);if(_again)gSpesC1Unused++;}
+  else if(_spesC1Cleared && self.handle && spesWallOn()){nmb_render_color_unused(self.handle,0x101);gSpesC1Skip++;}
+  [super endEncoding];
+ }
+@@ -1385,7 +1391,7 @@
+  static const bool on=[]{const char *v=getenv("SPES_HIDDEN_FILLS");return !(v && *v=='0');}();
+  const int kind=on && instances==1 && _pipeline && !_skipDraws?_pipeline.spesOpaque:0;
+  float box[4];
+- if(!kind){if(on && _pipeline && _pipeline.spesOpaque==1 && instances!=1)gSpesNoInst++;[self spesFlush];return false;}
++ if(!kind){if(on && _pipeline){const char *pn=_pipeline.spesName?_pipeline.spesName.UTF8String:"";if(strstr(pn,"PBGRAXm_A2Xhf ")){gSpesHoldZero++;static unsigned n=0;if(n++<4)NBLOG(@"native-metal: spes hold0 %s op=%d inst=%lu skip=%d sz=%llux%llu",pn,_pipeline.spesOpaque,(unsigned long)instances,(int)_skipDraws,(unsigned long long)_spesW,(unsigned long long)_spesH);}}if(on && _pipeline && _pipeline.spesOpaque==1 && instances!=1)gSpesNoInst++;[self spesFlush];return false;}
+  if(![self spesBox:box of:d]){if(kind==1)gSpesNoBox++;[self spesFlush];return false;}
+  for(size_t i=0;i<_fills.size();) {
+   const float *b=_fills[i].box;
+@@ -2696,6 +2702,7 @@
+            [what isEqualToString:@"com.apple.coreanimation.draw.PBGRAXm_TimgA2Xhf_Isrc"])state.spesOpaque=2;
+    else if([what hasPrefix:@"com.apple.coreanimation.draw.PBGRAXm_TimgA2Xhf"] && ([what hasSuffix:@"_Ixrg"] || [what hasSuffix:@"_IsrcCcl"]))state.spesOpaque=3;
+   }
++  if(what && [what isEqualToString:@"com.apple.coreanimation.draw.PBGRAXm_A2Xhf"] && state.spesOpaque!=1){gSpesA2Zero++;NBLOG(@"native-metal: spes a2xhf op=0 c0=%lu/%d c1=%lu/%lu",(unsigned long)c0.writeMask,(int)c0.blendingEnabled,(unsigned long)c1.pixelFormat,(unsigned long)c1.writeMask);}
+   state.spesLuma=[what hasPrefix:@"com.apple.coreanimation.draw."] && [what containsString:@"_TlubA2"];
+   const auto has=[what](NSString *t)->bool{return [what containsString:t];};
+   state.spesSecond=![what hasPrefix:@"com.apple.coreanimation.draw."] || c1.writeMask!=MTLColorWriteMaskNone || has(@"S1") || has(@"M0") || has(@"M1") || has(@"Idst");

@@ -1,0 +1,13 @@
+spes: skip memoryless c1 clear when first c1 draw is opaque PBGRAXm_TimgA2S1Xhf_IsrcM0
+
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -1284,7 +1284,7 @@
+  const char *name=p.spesName?p.spesName.UTF8String:"?";
+  if(!_second) {
+   _second=true;
+-  if(_again && strstr(name,"PBGRAXm_TatcA2S1Xhf") && scSet &&
++  if(_again && (strstr(name,"PBGRAXm_TatcA2S1Xhf") || strstr(name,"PBGRAXm_TimgA2S1Xhf_IsrcM0")) && scSet &&
+      (!_viewportSet || (_viewport.originX<=0 && _viewport.originY<=0 && _viewport.originX+_viewport.width>=_spesW && _viewport.originY+_viewport.height>=_spesH))) {
+    _spesC1Cleared=true;_spesC1Clip=sc;
+   } else if(_again) {

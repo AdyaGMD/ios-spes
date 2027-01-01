@@ -123,9 +123,20 @@ Observed (2027-01-01 speed runs `b93`–`b111`, logs in `research/loop/` and pee
   - **`pace` jumped to `224–268 f/5 s` (`mean 238.0` vs `b120` `234.1`, `1v mean 174.7 → 200.1`, peak `248` `1v` = `92.5%`!, `2v mean 54.4 → 17.1` = `3.2×` lower!)**, `polls busy = 601–785` (vs `b120` `13–35`).
   - **`TR block 1` hit `34 f in 33 v` (`100.0%` locked 60.0 fps, `0` gaps > 20 ms!)**: `f-v: 0.0..0.1 ms`, `n-v: p50=8.8 ms`, `e-v: p50=9.9 ms`, `g-v: p50=12.7 ms`, `busy=99`.
   - **Remaining cause of `3v mean = 19.3` (vs `b120` `4.5`)**: `IOTimerEventSource` vsync jitter is **`14.8..18.4 ms` (`std=0.59 ms`)**; in `block 0`, a `18.4 → 15.1 ms` swing drifted `n-v` from `8.8 → 13.6 ms` until `g245` landed at `v6319 + 0.3 ms` (un-snapped), triggering a `49.5 ms` (`3v`) stall before `d245` woke.
+- **`b123-home-diag`** (`all75.img`, `frontend/0018-spes-diag-a2xhf-c1.patch`, `NegroniMetal` `7af0e463...`, pure Home/Library, `shots-all75-b123-home-diag.png` crisp):
+  - **EXACT root cause of `c1skip` stopping after `passes 1500` found**: `passes 1500→3000`: **`c1u +942` (unused), `c1o +557` (100% `PBGRAXm_TimgA2S1Xhf_IsrcM0`, `c0:0 c1:f`, `sc=(0,0,1125x2436)`!), `c1skip +1`** (`942+557+1 = 1500/1500`!), `c1e = 0`, `c1ns = 0`, `a2z = 0`, `h0 = 0`.
+  - Verified in `b93/gd-draws.txt`: **`37/37` (`0` bad)** `PBGRAXm_TimgA2S1Xhf_IsrcM0` / `PBGRAXm_TbdsA2Xhf_Isup_IsrcM1` pairs have the `M1` read box strictly inside the opaque `IsrcM0` write box.
+  - `b123` baseline: `2d-px = 529–542 M (3.55–3.63 M/f)`, `2d-alive = 173–187 M (1.19–1.28 M/f)`, `rp5 = 14.19 ms`, `rp6 = 22.80 ms`, `rp12 = 22.58 ms`, `145–160 f/5 s`.
+- **`b124-home-c1m0`** (**MAJOR HOME SCREEN 2D WIN**; `all75.img`, **`frontend/0019-spes-c1-isrcm0-skip.patch`**, `NegroniMetal` `75ac53d2...`, `shots-all75-b124-home-c1m0.png` crisp, zero artifacts on widgets/folders/dock/Library!):
+  - **`c1skip`: `235 → 1,195` (`+549` skipped in `passes 1500→3000`; `c1o = 0`, `c1e = 0`, `c1ns = 0`, `a2z = 0`, `h0 = 0`)!**
+  - **`2d-px/frame`: `3.55–3.63 M → 0.77–0.95 M` (`-78%`, `4.6×` lower!)**
+  - **`2d-alive/frame`: `1.19–1.28 M → 0.39–0.42 M` (`-68%`, `3.0×` lower, `-0.80 ms/frame`!)**
+  - **`rp5 dr65 kpx5860`: `14.19 → 13.44 ms` (`12.4 ms` GPU in `TR block 1` — `4.3 ms` headroom below `16.67 ms`!)**
+  - **`rp12 dr116 kpx8665`: `22.58 → 21.96 ms` (`min 19.08 ms`)**; `rp6 dr73 kpx5416`: `22.80 → 22.38 ms`; Home 5 s peak **`168 f/5 s` (`67` `1v`, `+12%` fps / `+31%` `1v` vs `b123`)**.
+  - **`rb/f = 17.98 M`, `sp/f = 17.53 M` (`97.5%` pure 3D shaders at `4.70 ops/sp-cycle`!)** — remaining Home/Library gap on `rp6`/`rp12` is purely 3D ALU (`80–83 M ops/f` avg, `~95–105 M` on `rp6`/`rp12`).
 - **Next**:
-  1. Tighten `sweetfb_hz=60` vsync timer / test `spessnap_ms` + add 1-line `NBLOG` diagnostic in `NegroniMetal` for (a) intermittent `PBGRAXm_A2Xhf` `spesOpaque==0` (`b106`/`b109b`/`b121`), and (b) why `c1skip` stopped growing after `passes 1500` on Home/Library (`b117` `200→204`, `b119` `222→223`) while `2d-px` remains `3.03–3.76 M/f` (`2d-alive 0.93–1.29 M/f` ≈ `0.83–1.16 ms/f`).
-  2. Home/Library: `b119` `rp5` (`14.19 ms`) is `<16.67 ms` and `b118` App Switcher `rp1 dr8` is `15.68 ms` (`293–296 f/5 s`); `rp6 dr73 kpx5416` (`21.78 ms`) and `rp12 dr116 kpx8761` (`22.46 ms`) remain `+5.1–5.8 ms` over budget.
+  1. Re-enable `GeometryJump` (`b125-gd-c1m0-snap10` on `all78-snap10.img` with `frontend/0018+0019`) so `a2z`/`h0` catch the intermittent `fills held = 0` drop (`b106`/`b109b`/`b121`) if it recurs, and push GD from `268 → 300 f/5 s` (tighten `0201` `spessnap_ms` / reduce `3v` stalls when `g` slips past `v`).
+  2. Home/Library: `rp5` (`13.44 ms`, `12.4 ms` GPU) and App Switcher `rp1 dr8` (`15.68 ms`, `293–296 f/5 s`) are already `<16.67 ms`; `rp6`/`rp12` (`21.96–22.38 ms`) are `97.5%` shader ALU.
 
 # Previous handoff, 2027-01-01 (16:45)
 
