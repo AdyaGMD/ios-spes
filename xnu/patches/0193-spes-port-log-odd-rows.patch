@@ -1,0 +1,15 @@
+The port log (0192) leaves out ordinary 4608-byte rows: dozens of those used up its lines before the snapshot.
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 40760a4..5bea6e3 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -1393,7 +1393,7 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 		sweet_surface_web_lookup(s, "by port");
+ 		/* Who opens a screen-sized surface by port, and how it went (the App Library's snapshot: 4512-byte rows). */
+ 		static uint32_t told;
+-		if ((ret != kIOReturnSuccess || (s != NULL && s->width >= 1000 && s->height >= 2000)) && told < 48) {
++		if ((ret != kIOReturnSuccess || (s != NULL && s->width >= 1000 && s->height >= 1000 && s->bytesPerRow != 4608)) && told < 64) {
+ 			char who[32];
+ 			told++;
+ 			proc_selfname(who, (int)sizeof(who));
