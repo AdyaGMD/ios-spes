@@ -71,7 +71,15 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
  }
  @end
  
-@@ -624,7 +645,7 @@
+@@ -517,6 +538,7 @@
+ @interface NBRenderPipeline : NBObject
+ @property(nonatomic) NmbRenderPipeline *handle;
+ @property(nonatomic,copy) NSString *spesName;
++@property(nonatomic) bool spesLuma,spesSecond;   // CoreAnimation's luma boost; writes or reads the second attachment
+ @property(nonatomic) int spesOpaque;   // 1: a plain colour over whatever was there, 2: an opaque picture, 0: anything else
+ @end
+ @implementation NBRenderPipeline
+@@ -624,7 +646,7 @@
  }
  @interface NBEncoder : NBObject {
  @public
@@ -80,11 +88,10 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
   unsigned spesCount;
  }
  @property(nonatomic) NmbEncoder *handle;
-@@ -655,7 +676,76 @@
-    buffer.wrapped,(unsigned long)nmb_buffer_length(buffer.handle),commandBuffer.label);
+@@ -656,6 +678,75 @@
    return;
   }
-+}
+ }
 +/*
 + * spes: compressed twins. CoreAnimation draws the wallpaper's layers (1326x1326, 1271x1823, ... pictures other processes made, in shared
 + * memory as plain rows) into every frame; the A610 reads plain rows at about half the speed of its own compressed tiles (vkbench).
@@ -110,7 +117,7 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
 + t.spesVersion++;
 + if(!t.spesImage)return;
 + std::lock_guard<std::mutex> lock(gSpesTwinLock);t.spesTwin=nil;t.spesSince=0;t.spesState=3;   // one that is written to is not tried again
- }
++}
 +// The texture to sample instead, or nil.
 +static NBTexture *spesTwinFor(NBTexture *t) {
 + if(!spesTwinsOn())return nil;
@@ -157,7 +164,7 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
  @implementation NBEncoder
  - (void)dealloc {if(_handle)nmb_encoder_discard(_handle);}
  - (bool)check:(bool)ok what:(const char *)what {
-@@ -666,7 +756,7 @@
+@@ -666,7 +757,7 @@
   if(!spesDrawsFile())return;
   spesCount++;spesDraws+=" ";spesDraws+=std::to_string(vertices);spesDraws+="v "+spesPipe;
   for(const std::string &t:spesTex)spesDraws+=t;
@@ -166,7 +173,7 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
  }
  - (void)spesFlush {}
  - (void)endEncoding {
-@@ -674,7 +764,7 @@
+@@ -674,7 +765,7 @@
   if(spesCount && spesDrawsFile()) {
    static std::mutex lock;static std::unordered_map<size_t,bool> seen;static uint64_t passes;
    std::lock_guard<std::mutex> hold(lock);passes++;
@@ -175,7 +182,7 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
     fprintf(spesDrawsFile(),"ENC %llu t=%llu draws %u %s",(unsigned long long)passes,(unsigned long long)(nowUs()/1000),spesCount,spesDraws.c_str());
     fflush(spesDrawsFile());
    }
-@@ -696,6 +786,10 @@
+@@ -696,6 +787,10 @@
  - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
   if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
   if(texture)[_commandBuffer.resourceOwners addObject:texture];
@@ -186,7 +193,7 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
   if(texture && [(NBTexture *)texture surface])[_commandBuffer.surfaces addObject:texture];
   if(texture && (texture.usage&MTLTextureUsageShaderWrite))[_commandBuffer wroteTexture:texture];   // NegroniMetal: may be written
   [self check:nmb_encoder_set_texture(_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"];
-@@ -791,7 +885,36 @@
+@@ -791,7 +886,59 @@
  };
  static std::atomic<uint64_t> gSpesHeld{0},gSpesHidden{0};
  extern "C" void native_bridge_metal_spes_fills(uint64_t out[2]) {out[0]=gSpesHeld;out[1]=gSpesHidden;}
@@ -214,8 +221,31 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
 + static const bool on=[]{const char *v=getenv("SPES_WALL");return !(v && *v=='0') && !strcmp(getprogname(),"backboardd");}();
 + return on;
 +}
++/*
++ * spes: CoreAnimation's blurred backgrounds are small pictures (284x611) drawn over the whole screen through a colour table, 68 instructions
++ * for every pixel of the screen. The colours are looked up at the picture's own size instead, into a texture, which is then drawn over the
++ * screen as a plain picture. That takes a pass of its own before the draw: the pass it belongs to is ended and begun again, which loses
++ * nothing as long as its second (memoryless) attachment has not been used. SPES_SMALL_CUBE=0 turns it off.
++ */
++static NBRenderPipeline *__strong gSpesCube[2],*__strong gSpesPlain[2];    // [0] with dither, [1] without
++static NBRenderPipeline *__strong gSpesPlainOver[2];
++static std::atomic<uint64_t> gSpesSmall{0},gSpesSmallNot{0};
++static void spesCubeKnow(NSString *what,NBRenderPipeline *state) {
++ static NSString *const names[6]={@"PBGRAXm_TimgA2Xhfn_IsrcCcl",@"PBGRAXm_TimgA2Xhf_IsrcCcl",@"PBGRAXm_TimgA2Xhfn_Isrc",@"PBGRAXm_TimgA2Xhf_Isrc",
++  @"PBGRABsovXm_TimgA2Xhfn_Isrc",@"PBGRABsovXm_TimgA2Xhf_Isrc"};
++ for(int i=0;i<6;i++)if([what isEqualToString:[@"com.apple.coreanimation.draw." stringByAppendingString:names[i]]]) {
++  std::lock_guard<std::mutex> lock(gWall.lock);(i<2?gSpesCube[i]:i<4?gSpesPlain[i-2]:gSpesPlainOver[i-4])=state;
++ }
++}
++// CoreAnimation ends a frame with its luma boost, which reads the finished screen back and raises its luminance for the panel of the iPhone
++// this phone says it is. Left out, as NamiOS does (metal/plugin/HMPluginEncoders.m, hm_luma_boost_left_out): SPES_LUMA_BOOST=1 draws it.
++static bool spesNoLuma() {
++ static const bool off=[]{const char *v=getenv("SPES_LUMA_BOOST");return !(v && *v=='1');}();
++ return off;
++}
  @interface NBRenderEncoder : NBEncoder {
 + @public
++ NmbRenderPassDescriptor _pass;bool _again,_odd,_second;   // what the pass was begun with; may be begun again; state not kept in _now; second attachment used
 + int _wall;                                   // 0: no, 1: the pass's first draws are looked at
 + bool _wallHolding;
 + @private
@@ -223,29 +253,29 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
   BOOL _skipDraws;   // NegroniMetal: the last pipeline setting was refused, so the runtime still holds the one before
   std::vector<SpesFill> _fills;
   NBRenderPipeline *_pipeline;
-@@ -802,6 +925,195 @@
+@@ -802,6 +949,264 @@
  - (void)spesFlush;
  @end
  @implementation NBRenderEncoder
 +// What is bound, as long as the pass's first draws are looked at.
 +- (void)buffer:(id<MTLBuffer>)b offset:(NSUInteger)o index:(NSUInteger)i stage:(uint32_t)stage {
-+ if(_wall && i<8 && stage){SpesBound &at=stage==1?_now.vertex[i]:_now.fragment[i];at.buffer=[(id)b isKindOfClass:[NBBuffer class]]?(NBBuffer *)b:nil;at.offset=o;at.bytes.clear();}
++ if(_again && i<8 && stage){SpesBound &at=stage==1?_now.vertex[i]:_now.fragment[i];at.buffer=[(id)b isKindOfClass:[NBBuffer class]]?(NBBuffer *)b:nil;at.offset=o;at.bytes.clear();}
 + [super buffer:b offset:o index:i stage:stage];
 +}
 +- (void)offset:(NSUInteger)o index:(NSUInteger)i stage:(uint32_t)stage {
-+ if(_wall && i<8 && stage)(stage==1?_now.vertex[i]:_now.fragment[i]).offset=o;
++ if(_again && i<8 && stage)(stage==1?_now.vertex[i]:_now.fragment[i]).offset=o;
 + [super offset:o index:i stage:stage];
 +}
 +- (void)bytes:(const void *)p length:(NSUInteger)n index:(NSUInteger)i stage:(uint32_t)stage {
-+ if(_wall && i<8 && stage && p){SpesBound &at=stage==1?_now.vertex[i]:_now.fragment[i];at.buffer=nil;at.offset=0;at.bytes.assign((const char *)p,n);}
++ if(_again && i<8 && stage && p){SpesBound &at=stage==1?_now.vertex[i]:_now.fragment[i];at.buffer=nil;at.offset=0;at.bytes.assign((const char *)p,n);}
 + [super bytes:p length:n index:i stage:stage];
 +}
 +- (void)texture:(id<MTLTexture>)t index:(NSUInteger)i stage:(uint32_t)stage {
-+ if(_wall && i<8 && stage==2)_now.texture[i]=[(id)t isKindOfClass:[NBTexture class]]?(NBTexture *)t:nil;
++ if(_again && i<8 && stage==2)_now.texture[i]=[(id)t isKindOfClass:[NBTexture class]]?(NBTexture *)t:nil;
 + [super texture:t index:i stage:stage];
 +}
 +- (void)sampler:(id<MTLSamplerState>)t index:(NSUInteger)i stage:(uint32_t)stage {
-+ if(_wall && i<8 && stage==2)_now.sampler[i]=(id)t;
++ if(_again && i<8 && stage==2)_now.sampler[i]=(id)t;
 + [super sampler:t index:i stage:stage];
 +}
 +- (void)spesApply:(const SpesState &)st {
@@ -270,6 +300,7 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
 + const std::string pipe=spesPipe;
 + for(const SpesWallDraw &h:held) {
 +  if(spesDrawsFile())spesPipe=h.state.pipeline.spesName?h.state.pipeline.spesName.UTF8String:"?";
++  if(h.state.pipeline.spesSecond)_second=true;
 +  [self spesApply:h.state];
 +  if(![self spesIssue:h.draw])noteSkipped([@"held draw: " stringByAppendingString:lastError()],true);
 + }
@@ -378,8 +409,71 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
 + gWall.streak=whole?gWall.streak+1:0;gWall.last=_wallKeys;
 + if(gWall.streak>=2 && gWall.state!=1 && gWall.state!=3 && !(gWall.state==2 && gWall.keys==_wallKeys))gWall.want=_wallKeys;
 +}
++// A small picture through a colour table over much of the screen: see gSpesCube.
++- (bool)spesSmall:(const SpesDraw &)d instances:(NSUInteger)instances {
++ if(!_again || instances!=1 || _skipDraws || !_now.pipeline || d.count!=6)return false;
++ const char *name=_now.pipeline.spesName.UTF8String;
++ if(!name || !strstr(name,"_TimgA2Xhf") || !strstr(name,"_IsrcCcl "))return false;
++ [self spesWallBreak];
++ const bool over=!strncmp(name,"PBGRABsovXm_",12);const int plainly=strstr(name,"Xhfn_")?0:1;
++ if(!over && strncmp(name,"PBGRAXm_",8))return false;
++ NBTexture *source=_now.texture[3];float box[4];std::vector<uint8_t> v;
++ if(!source || !_now.scissorSet || !_now.viewportSet || ![self spesBox:box of:d] || !spesFetch(d,_now.vertex[1],v))return false;
++ const NSUInteger w=source.width,h=source.height;const float bw=box[2]-box[0],bh=box[3]-box[1];
++ const MTLScissorRect &c=_now.scissor;
++ const float sw=std::min(box[2],(float)(c.x+c.width))-std::max(box[0],(float)c.x),sh=std::min(box[3],(float)(c.y+c.height))-std::max(box[1],(float)c.y);
++ if(sw<=0 || sh<=0 || sw*sh<600000 || sw*sh<6.0f*w*h)return false;
++ NBRenderPipeline *cube,*plain;
++ {std::lock_guard<std::mutex> lock(gWall.lock);cube=gSpesCube[plainly]?gSpesCube[plainly]:gSpesCube[!plainly];
++  plain=over?(gSpesPlainOver[plainly]?gSpesPlainOver[plainly]:gSpesPlainOver[!plainly]):(gSpesPlain[plainly]?gSpesPlain[plainly]:gSpesPlain[!plainly]);}
++ if(_odd || _second || !cube || !plain) {
++  if(gSpesSmallNot++<6)NBLOG(@"native-metal: colour table at full size: %s%s%s%s",_odd?"state ":"",_second?"second attachment ":"",cube?"":"no table pipeline ",plain?"":"no plain pipeline");
++  return false;
++ }
++ static NSMutableDictionary<NSNumber *,NSArray *> *kept;id<MTLDevice> device=(id<MTLDevice>)gDeviceObject;
++ if(!kept)kept=[NSMutableDictionary new];
++ NSNumber *size=@(w<<16|h);NSArray *pair=kept[size];
++ if(!pair) {
++  MTLTextureDescriptor *t=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
++  t.usage=MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget;t.storageMode=MTLStorageModePrivate;
++  id<MTLTexture> a=[device newTextureWithDescriptor:t],b=[device newTextureWithDescriptor:t];
++  if(!a || !b)return false;
++  if(kept.count>=8)[kept removeAllObjects];
++  kept[size]=pair=@[a,b];
++ }
++ std::vector<uint8_t> first=v,then=v;const uint16_t one[4]={0x3c00,0x3c00,0x3c00,0x3c00};
++ for(size_t i=0;i<6;i++) {
++  float q[2];memcpy(q,&v[i*48],8);const float at[2]={(q[0]-box[0])/bw,(q[1]-box[1])/bh},all[2]={at[0]*1125.0f,at[1]*2436.0f};
++  memcpy(&first[i*48],all,8);memcpy(&then[i*48+16],at,8);memcpy(&then[i*48+32],one,8);
++ }
++ if([self spesHold:d instances:1])return true;
++ NBCommandBuffer *commands=self.commandBuffer;
++ nmb_render_color_unused(self.handle,1);
++ NmbEncoder *ended=self.handle;self.handle=nullptr;
++ if(![self check:nmb_encoder_end(ended) what:"end before the colour table"])return true;
++ MTLRenderPassDescriptor *small=[MTLRenderPassDescriptor renderPassDescriptor];
++ for(unsigned i=0;i<2;i++){small.colorAttachments[i].texture=pair[i];small.colorAttachments[i].loadAction=MTLLoadActionClear;small.colorAttachments[i].storeAction=i?MTLStoreActionDontCare:MTLStoreActionStore;}
++ NBRenderEncoder *e=(NBRenderEncoder *)[(id<MTLCommandBuffer>)commands renderCommandEncoderWithDescriptor:small];
++ if(e) {
++  SpesState st=_now;st.pipeline=cube;st.vertex[1].buffer=(NBBuffer *)spesCopied(first.data(),first.size());st.vertex[1].offset=0;
++  st.viewport.originX=st.viewport.originY=0;st.viewport.width=w;st.viewport.height=h;st.scissor=MTLScissorRect{0,0,w,h};
++  if(spesDrawsFile())e->spesPipe="SMALL colour table";
++  [e spesApply:st];[e spesIssue:SpesDraw{MTLPrimitiveTypeTriangle,0,6,nil,MTLIndexTypeUInt16,0,0}];[(id<MTLRenderCommandEncoder>)e endEncoding];
++ }
++ NmbRenderPassDescriptor pass=_pass;pass.colors[0].load=MTLLoadActionLoad;
++ NmbEncoder *again=nmb_render_encoder_new(commands.handle,&pass);
++ if(!again){[commands refuse:[@"begin after the colour table: " stringByAppendingString:lastError()]];return true;}
++ self.handle=again;
++ SpesState st=_now;st.pipeline=plain;st.texture[3]=(NBTexture *)pair[0];st.vertex[1].buffer=(NBBuffer *)spesCopied(then.data(),then.size());st.vertex[1].offset=0;
++ const std::string pipe=spesPipe;if(spesDrawsFile())spesPipe="SMALL picture over the screen, "+pipe;
++ [self spesApply:st];[self spesIssue:SpesDraw{MTLPrimitiveTypeTriangle,0,6,nil,MTLIndexTypeUInt16,0,0}];[self spesApply:_now];
++ spesPipe=pipe;if(_wall){[self spesWallLearn];}
++ gSpesSmall++;
++ return true;
++}
 +// Whether the draw is taken care of.
 +- (bool)spesWall:(const SpesDraw &)d instances:(NSUInteger)instances {
++ if([self spesSmall:d instances:instances])return true;
 + if(!_wall)return false;
 + float screens=0;const uint64_t key=instances==1?[self spesKey:d covers:&screens]:0;
 + const size_t at=_wallKeys.size();
@@ -408,30 +502,36 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
 + return true;
 +}
 +- (void)spesWallOpen {
-+ _wall=1;
++ static const bool small=[]{const char *v=getenv("SPES_SMALL_CUBE");return !(v && *v=='0');}();
++ _wall=1;_again=true;_odd=!small;
 + std::lock_guard<std::mutex> lock(gWall.lock);
 + if(!gWall.want.empty())_wallGoal=gWall.want;else if(gWall.state==2)_wallGoal=gWall.keys;
 + _wallHolding=!_wallGoal.empty();
 + static uint64_t passes=0;
-+ if(++passes%3000==0)NBLOG(@"native-metal: wallpaper kept: used %llu, broken off %llu, made %llu, state %d",(unsigned long long)gWall.used,(unsigned long long)gWall.broken,(unsigned long long)gWall.made,gWall.state);
++ if(++passes%3000==0)NBLOG(@"native-metal: wallpaper kept: used %llu, broken off %llu, made %llu, state %d; small colour tables %llu, not %llu",(unsigned long long)gWall.used,(unsigned long long)gWall.broken,(unsigned long long)gWall.made,gWall.state,(unsigned long long)gSpesSmall.load(),(unsigned long long)gSpesSmallNot.load());
 +}
-+- (void)endEncoding {[self spesWallBreak];[self spesWallLearn];[super endEncoding];}
++- (void)endEncoding {
++ [self spesWallBreak];[self spesWallLearn];[self spesFlush];
++ if(!_second && self.handle && spesWallOn())nmb_render_color_unused(self.handle,1);
++ [super endEncoding];
++}
  // NegroniMetal (Chlorophyll docs/FIXES.md "Black or grey wallpaper", MIT): one refused draw failed the whole command buffer, so the rest of
  // the frame was never drawn. A refused (or nil) render pipeline and a refused draw are now skipped and logged once; the command buffer goes
  // on. The runtime records nothing for a refused draw and keeps the previous state for a refused pipeline (metal2vulkan-runtime render.rs),
-@@ -813,7 +1125,7 @@
+@@ -813,7 +1218,7 @@
   if(!nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle])) {
    _skipDraws=YES;noteSkipped([@"setRenderPipelineState: " stringByAppendingString:lastError()],false);return;
   }
 - _skipDraws=NO;_pipeline=(NBRenderPipeline *)state;
-+ _skipDraws=NO;_pipeline=(NBRenderPipeline *)state;if(_wall)_now.pipeline=_pipeline;
++ _skipDraws=NO;_pipeline=(NBRenderPipeline *)state;if(_again)_now.pipeline=_pipeline;
   if(spesDrawsFile()){NSString *name=[(NBRenderPipeline *)state spesName];spesPipe=name?name.UTF8String:"?";}
  }
  // The axis-aligned rectangle a draw of two triangles fills, in the vertices' own coordinates (float4 first in 48 bytes).
-@@ -887,6 +1199,31 @@
+@@ -886,6 +1291,31 @@
+  if(kind!=1 || _fills.size()>=8){[self spesFlush];return false;}
   SpesFill f;f.draw=d;f.pipeline=_pipeline;f.vertices=_vertices;f.offset=_verticesOffset;memcpy(f.box,box,sizeof box);
   _fills.push_back(f);gSpesHeld++;return true;
- }
++}
 +// SPES_METAL_DRAWS: sums of what a draw is given (its vertices, the first bytes of its fragment inputs), its clip and the area it covers.
 +- (void)spesSum:(const SpesDraw &)d {
 + spesInput.clear();
@@ -456,59 +556,74 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
 + snprintf(text,sizeof text," V%08x box %.0f,%.0f,%.0f,%.0f clip %lu,%lu,%lux%lu F",v,x0,y0,x1,y1,_scissorSet?(unsigned long)_scissor.x:0,
 +  _scissorSet?(unsigned long)_scissor.y:0,_scissorSet?(unsigned long)_scissor.width:0,_scissorSet?(unsigned long)_scissor.height:0);
 + spesInput=text+parts;
-+}
+ }
  // SPES_METAL_DRAWS: what a colour matrix draw is given (the first few).
  - (void)spesMatrix {
-  static std::atomic<unsigned> said{0};
-@@ -953,6 +1290,7 @@
+@@ -953,6 +1383,8 @@
  - (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {[self sampler:s index:i stage:1];}
  - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {[self sampler:s index:i stage:2];}
  - (void)setDepthStencilState:(id<MTLDepthStencilState>)state {
 + [self spesWallBreak];
++ if(state)_odd=true;
   [self spesFlush];
   if(state && ![(id)state isKindOfClass:[NBDepthStencil class]]){[self.commandBuffer refuse:@"foreign depth/stencil state"];return;}
   [self check:nmb_render_set_depth_stencil(self.handle,state?[(NBDepthStencil *)state handle]:nullptr) what:"setDepthStencilState"];
-@@ -960,13 +1298,13 @@
+@@ -960,13 +1392,13 @@
  - (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode {(void)depthClipMode;}
  - (void)setViewport:(MTLViewport)v {
   if(_viewportSet && !memcmp(&v,&_viewport,sizeof v))return;
 - [self spesFlush];_viewport=v;_viewportSet=YES;
-+ [self spesFlush];_viewport=v;_viewportSet=YES;if(_wall){_now.viewport=v;_now.viewportSet=true;}
++ [self spesFlush];_viewport=v;_viewportSet=YES;if(_again){_now.viewport=v;_now.viewportSet=true;}
   const double values[6]={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
   [self check:nmb_render_set_viewport(self.handle,values) what:"setViewport"];
  }
  - (void)setScissorRect:(MTLScissorRect)r {
   if(_scissorSet && !memcmp(&r,&_scissor,sizeof r))return;
 - [self spesFlush];_scissor=r;_scissorSet=YES;
-+ [self spesFlush];_scissor=r;_scissorSet=YES;if(_wall){_now.scissor=r;_now.scissorSet=true;}
++ [self spesFlush];_scissor=r;_scissorSet=YES;if(_again){_now.scissor=r;_now.scissorSet=true;}
   const uint64_t values[4]={r.x,r.y,r.width,r.height};
   [self check:nmb_render_set_scissor(self.handle,values) what:"setScissorRect"];
  }
-@@ -1004,11 +1342,14 @@
+@@ -974,6 +1406,7 @@
+ - (void)raster {
+  [self spesFlush];
+  NSNumber *cull=objc_getAssociatedObject(self,"cull"),*winding=objc_getAssociatedObject(self,"winding"),*fill=objc_getAssociatedObject(self,"fill");
++ _odd=true;
+  [self check:nmb_render_set_raster(self.handle,cull.unsignedLongLongValue,winding.unsignedLongLongValue,fill.unsignedLongLongValue) what:"raster state"];
+ }
+ - (void)setCullMode:(MTLCullMode)m {objc_setAssociatedObject(self,"cull",@(m),OBJC_ASSOCIATION_RETAIN);[self raster];}
+@@ -1004,12 +1437,18 @@
   [self check:nmb_render_set_stencil_reference(self.handle,f,b) what:"setStencilReferenceValues"];
  }
  - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
 + [self spesWallBreak];
++ _odd=true;
   const float c[4]={r,g,b,a};[self check:nmb_render_set_blend_color(self.handle,c) what:"setBlendColor"];
  }
  - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
   gDraws++;self.commandBuffer->encodedWork.draws++;
   if(![self drawAllowed])return;
++ if(_pipeline.spesLuma && spesNoLuma())return;
 + [self spesSum:SpesDraw{t,s,n,nil,MTLIndexTypeUInt16,0,0}];
 + if([self spesWall:SpesDraw{t,s,n,nil,MTLIndexTypeUInt16,0,0} instances:b?0:i])return;
   if([self spesHold:SpesDraw{t,s,n,nil,MTLIndexTypeUInt16,0,0} instances:b?0:i])return;
++ if(_pipeline.spesSecond)_second=true;
   [self spesMatrix];[self spesDraw:(unsigned)n];
   if(!nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b))noteSkipped([@"drawPrimitives: " stringByAppendingString:lastError()],true);
-@@ -1025,6 +1366,8 @@
+ }
+@@ -1025,7 +1464,11 @@
   if(![(id)b isKindOfClass:[NBBuffer class]]){noteSkipped(b?@"drawIndexedPrimitives: foreign index buffer":@"drawIndexedPrimitives: nil index buffer",true);return;}
   [self.commandBuffer.resourceOwners addObject:b];
   if(![self drawAllowed])return;
++ if(_pipeline.spesLuma && spesNoLuma())return;
 + [self spesSum:SpesDraw{t,0,n,(NBBuffer *)b,k,o,v}];
 + if([self spesWall:SpesDraw{t,0,n,(NBBuffer *)b,k,o,v} instances:bi?0:i])return;
   if([self spesHold:SpesDraw{t,0,n,(NBBuffer *)b,k,o,v} instances:bi?0:i])return;
++ if(_pipeline.spesSecond)_second=true;
   [self spesMatrix];[self spesDraw:(unsigned)n];
   if(!nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi))
-@@ -1124,6 +1467,7 @@
+   noteSkipped([@"drawIndexedPrimitives: " stringByAppendingString:lastError()],true);
+@@ -1124,6 +1567,7 @@
  - (uint64_t)protectionOptions {return 0;}
  - (void)setProtectionOptions:(uint64_t)options {if(options)[self refuse:[NSString stringWithFormat:@"protection options 0x%llx",options]];}
  - (void)wroteTexture:(id)texture {
@@ -516,16 +631,17 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
   IOSurfaceRef surface=[texture isKindOfClass:[NBTexture class]]?[(NBTexture *)texture surface]:nullptr;
   if(surface)[_writtenSurfaces addObject:(__bridge id)surface];
  }
-@@ -1302,6 +1646,8 @@
+@@ -1302,6 +1746,9 @@
    }
    spes->spesDraws+="\n";
   }
++ spes->_pass=pass;
 + id<MTLTexture> c0=d.colorAttachments[0].texture;
 + if(spesWallOn() && c0 && d.colorAttachments[1].texture && c0.width==1125 && c0.height==2436 && c0.pixelFormat==MTLPixelFormatBGRA8Unorm && [(NBTexture *)c0 surface])[spes spesWallOpen];
   return [self encoder:spes handle:self.committed?nullptr:nmb_render_encoder_new(_handle,&pass) what:@"renderCommandEncoder"];
  }
  - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
-@@ -1786,6 +2132,18 @@
+@@ -1786,6 +2233,18 @@
  struct NBTargetDeviceArch {uint64_t arch;uint32_t subtype;const char *name;};
  static NBTargetDeviceArch gTargetDeviceInfo={0,0,"NegroniMetal"};
  @implementation NBDeviceMethods
@@ -544,7 +660,7 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
  - (NSString *)name {return gName;}
  - (const void *)targetDeviceInfo {return &gTargetDeviceInfo;}
  // NegroniMetal: _MTLDevice has neither on 20H392 [V Metal.classdump], so each was an unrecognised selector; without them every CIContext
-@@ -1881,7 +2239,7 @@
+@@ -1881,7 +2340,7 @@
   if(!row || row*d.height>length){NBLOG(@"native-metal: newTextureWithBytesNoCopy: %lux%lu fmt %lu does not fit %lu bytes",(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat,(unsigned long)length);return nil;}
   id<MTLBuffer> buffer=[(id<MTLDevice>)self newBufferWithBytesNoCopy:bytes length:(length+page-1)&~(page-1) options:MTLResourceStorageModeShared deallocator:deallocator];
   if(!buffer)return nil;
@@ -553,3 +669,19 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; s
  }
  - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)d isHeapOrBufferBacked:(BOOL)backed {
   (void)backed;
+@@ -2041,9 +2500,14 @@
+    if([what isEqualToString:@"com.apple.coreanimation.draw.PBGRAXm_A2Xhf"])state.spesOpaque=1;
+    else if([what isEqualToString:@"com.apple.coreanimation.draw.PBGRAXm_TimgA2Xhfn_Isrc"] ||
+            [what isEqualToString:@"com.apple.coreanimation.draw.PBGRAXm_TimgA2Xhf_Isrc"])state.spesOpaque=2;
++   else if([what hasPrefix:@"com.apple.coreanimation.draw.PBGRAXm_TimgA2Xhf"] && ([what hasSuffix:@"_Ixrg"] || [what hasSuffix:@"_IsrcCcl"]))state.spesOpaque=3;
+   }
++  state.spesLuma=[what hasPrefix:@"com.apple.coreanimation.draw."] && [what containsString:@"_TlubA2"];
++  const auto has=[what](NSString *t)->bool{return [what containsString:t];};
++  state.spesSecond=![what hasPrefix:@"com.apple.coreanimation.draw."] || c1.writeMask!=MTLColorWriteMaskNone || has(@"S1") || has(@"M0") || has(@"M1") || has(@"Idst");
++  if(c0.pixelFormat==MTLPixelFormatBGRA8Unorm && c1.pixelFormat==MTLPixelFormatBGRA8Unorm && spesWallOn())spesCubeKnow(what,state);
+  }
+- if(spesDrawsFile()) {
++ {
+   NSMutableString *name=[NSMutableString stringWithFormat:@"%@ %@ %@",[d.label stringByReplacingOccurrencesOfString:@"com.apple.coreanimation.draw." withString:@""],
+       d.vertexFunction.name,d.fragmentFunction.name];
+   for(unsigned i=0;i<2;i++) {

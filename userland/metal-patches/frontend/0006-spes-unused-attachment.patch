@@ -1,0 +1,31 @@
+spes: the bridge's word for a memoryless attachment that no draw of a pass uses
+
+--- a/flame/phone/metal2/bridge/NativeMetalObjects.rs
++++ b/flame/phone/metal2/bridge/NativeMetalObjects.rs
+@@ -1775,7 +1775,16 @@
+     })
+ }
+ 
++/// spes: nothing in the pass writes or reads color `index`.
+ #[unsafe(no_mangle)]
++pub extern "C" fn nmb_render_color_unused(encoder: *mut NmbEncoder, index: u32) -> bool {
++    guard(false, || {
++        render(encoder)?.spes_color_unused(index as usize);
++        Ok(true)
++    })
++}
++
++#[unsafe(no_mangle)]
+ pub extern "C" fn nmb_encoder_discard(encoder: *mut NmbEncoder) {
+     release(encoder)
+ }
+--- a/flame/phone/metal2/bridge/NativeMetalObjects.h
++++ b/flame/phone/metal2/bridge/NativeMetalObjects.h
+@@ -217,6 +217,7 @@
+ };
+ NmbEncoder *nmb_render_encoder_new(NmbCommandBuffer *, const struct NmbRenderPassDescriptor *);
+ bool nmb_encoder_end(NmbEncoder *);
++bool nmb_render_color_unused(NmbEncoder *, uint32_t index); /* spes: no draw of the pass writes or reads it */
+ void nmb_encoder_discard(NmbEncoder *);
+ 
+ /* stage: 0 compute, 1 vertex, 2 fragment */

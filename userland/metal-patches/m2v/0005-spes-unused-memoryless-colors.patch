@@ -1,0 +1,65 @@
+spes: a memoryless color that no draw of a pass writes or reads takes no clear
+
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -939,6 +939,8 @@
+ 
+ /// A render encoder (`MTLRenderCommandEncoder`): `Send`, not `Sync`; `end_encoding` consumes it.
+ pub struct RenderCommandEncoder {
++    /// spes: memoryless colors no draw of the pass writes or reads: they take no clear.
++    spes_unused: Vec<usize>,
+     core: EncoderCore,
+     /// The pass's instances before the current one, which the draws record into.
+     earlier: Vec<Instance>,
+@@ -1376,6 +1378,7 @@
+             called: false,
+             drew: false,
+             drawn: clear_reach::DrawnArea::default(),
++            spes_unused: Vec::new(),
+             coverage: linear_attachment::Coverage::default(),
+             inputs_read: BTreeSet::new(),
+             rewrites_unused_bits: false,
+@@ -2966,6 +2969,11 @@
+             self.current.rerecord = None;
+         }
+         Ok(())
++    }
++
++    /// spes: nothing in the pass writes or reads color `index`; a memoryless one is not cleared.
++    pub fn spes_color_unused(&mut self, index: usize) {
++        self.spes_unused.push(index);
+     }
+ 
+     /// `endEncoding`: begin the pass with its load and store operations, run the draws, and end
+@@ -3013,6 +3021,7 @@
+         // compute, where capture replay finds them: recorded before the pass's other steps
+         // (`render/capture.rs`).
+         let captured = self.capture_reach();
++        let spes_unused = std::mem::take(&mut self.spes_unused);
+         // Whether a command of the pass may read an attachment's bytes it did not name.
+         let unnamed_reads =
+             self.barrier_inside || self.reaches_unnamed || !self.executions.is_empty();
+@@ -3276,6 +3285,13 @@
+         // no tile, else cleared to zero or its clear value, Metal's answer in each tile a draw
+         // reaches (`clear_reach.rs`), and only in those `tiles` bounds.
+         let dont_care = clear_reach::dont_care_loads(&mut layout, reach);
++        for &index in &spes_unused {
++            if let Some(Some(color)) = layout.colors.get_mut(index) {
++                if color.memoryless && color.load == LoadAction::Clear {
++                    color.load = LoadAction::DontCare;
++                }
++            }
++        }
+         if let Some(named) = dont_care.named.clone() {
+             device.degrade(Degradation::DontCareLoadTiles, || {
+                 (
+--- a/crates/metal2vulkan-runtime/src/render/executions.rs
++++ b/crates/metal2vulkan-runtime/src/render/executions.rs
+@@ -1995,6 +1995,7 @@
+         let mut shadows = InstanceShadows::default();
+         shadows.add(&self.shadows, &[]);
+         RenderCommandEncoder {
++            spes_unused: Vec::new(),
+             core,
+             earlier: Vec::new(),
+             current: Instance {
