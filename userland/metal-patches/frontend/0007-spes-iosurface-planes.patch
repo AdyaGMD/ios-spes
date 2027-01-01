@@ -1,0 +1,128 @@
+spes: allow multi-plane IOSurfaces in newTextureWithDescriptor:iosurface:plane: (NV12 video and planar snapshots)
+--- a/flame/phone/metal2/bridge/NativeMetalObjects.h
++++ b/flame/phone/metal2/bridge/NativeMetalObjects.h
+@@ -87,6 +87,8 @@
+ NmbTexture *nmb_texture_new(NmbDevice *, const struct NmbTextureDescriptor *);
+ /* A linear texture over a buffer's bytes; iosurface marks the buffer as standing for a surface without planes (Metal's IOSurface rules). */
+ NmbTexture *nmb_texture_new_on_buffer(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row, bool iosurface);
++/* A texture over an IOSurface plane (planar marks IOSurfaceGetPlaneCount(surface) > 0). */
++NmbTexture *nmb_texture_new_on_iosurface(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row, bool planar);
+ NmbTexture *nmb_texture_new_linear(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row, uint64_t bytes_per_image);
+ /* whole: a view of every level and slice as format; else levels and slices are {start, count} and kind the view's texture type. */
+ NmbTexture *nmb_texture_new_view(NmbTexture *, uint64_t format, uint64_t kind, const uint64_t levels[2], const uint64_t slices[2], bool whole);
+--- a/flame/phone/metal2/bridge/NativeMetalObjects.rs
++++ b/flame/phone/metal2/bridge/NativeMetalObjects.rs
+@@ -799,6 +799,17 @@
+     })
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_texture_new_on_iosurface(buffer: *mut NmbBuffer, descriptor: *const NmbTextureDescriptor, offset: u64,
++                                               bytes_per_row: u64, planar: bool) -> *mut NmbTexture {
++    guard(std::ptr::null_mut(), || {
++        let descriptor = texture_descriptor(descriptor)?;
++        let buffer = &get(buffer)?.0;
++        let texture = buffer.new_texture_with_iosurface_plane(&descriptor, IoSurfacePlane::new(offset, bytes_per_row, planar));
++        Ok(boxed(NmbTexture(texture.map_err(e("texture over iosurface"))?)))
++    })
++}
++
+ /// `newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:` (Apple SPI).
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_texture_new_linear(buffer: *mut NmbBuffer, descriptor: *const NmbTextureDescriptor, offset: u64, bytes_per_row: u64,
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -156,6 +156,7 @@
+ @property(nonatomic) NmbTextureDescriptor descriptor;
+ @property(nonatomic,strong) NBBuffer *buffer;
+ @property(nonatomic) IOSurfaceRef surface;
++@property(nonatomic) NSUInteger surfacePlane;
+ @property(nonatomic) NSUInteger offset,rowBytes;
+ @property(nonatomic) NSUInteger parentLevel,parentSlice;   // NegroniMetal: a view's first level and slice in its parent
+ @property(nonatomic,strong) id<MTLTexture> parent;
+@@ -253,7 +254,7 @@
+ - (MTLCPUCacheMode)cpuCacheMode {return (MTLCPUCacheMode)((_descriptor.options&MTLResourceCPUCacheModeMask)>>MTLResourceCPUCacheModeShift);}
+ - (BOOL)isFramebufferOnly {return NO;}
+ - (IOSurfaceRef)iosurface {return _surface;}
+-- (NSUInteger)iosurfacePlane {return 0;}
++- (NSUInteger)iosurfacePlane {return _surfacePlane;}
+ - (id<MTLBuffer>)buffer {return _surface?nil:(id<MTLBuffer>)_buffer;}
+ - (NSUInteger)bufferOffset {return _offset;}
+ - (NSUInteger)bufferBytesPerRow {return _rowBytes;}
+@@ -273,7 +274,7 @@
+  if(!handle){NBLOG(@"native-metal: texture view refused: %@",lastError());return nil;}
+  NBTexture *view=[NBTexture new];view.handle=handle;NmbTextureDescriptor descriptor;nmb_texture_describe(handle,&descriptor);view.descriptor=descriptor;
+  view.parent=(id<MTLTexture>)self;view.buffer=_buffer;view.offset=_offset;view.rowBytes=_rowBytes;
+- if(_surface)view.surface=(IOSurfaceRef)CFRetain(_surface);
++ if(_surface){view.surface=(IOSurfaceRef)CFRetain(_surface);view.surfacePlane=_surfacePlane;}
+  return (id<MTLTexture>)view;
+ }
+ - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format {
+@@ -345,18 +346,18 @@
+   gSurfaceFlushBytes+=it->second;gTimeSurfaceFlush.add(began);
+  }
+ }
+-static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) {
++static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface,bool planar=false) {
+  // spes: the size by which the kernel marks a surface the GPU and the display pipe keep compressed (xnu/patches/0190, 0191).
+  // metal2vulkan is told by a row length no surface has (m2v/0004); the texture still reports the surface's own.
+- const bool packed=surface && d.width==1125 && d.height==2436 && row==4608 && buffer.surfaceOwner && IOSurfaceGetAllocSize(buffer.surfaceOwner)==12320768;
++ const bool packed=surface && !planar && d.width==1125 && d.height==2436 && row==4608 && buffer.surfaceOwner && IOSurfaceGetAllocSize(buffer.surfaceOwner)==12320768;
+  NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
+  NmbTexture *handle=nullptr;
+  // spes: CoreAnimation draws a snapshot into a surface's texture it asked with ShaderRead alone; Apple's driver does not mind (davinci).
+  if(surface && d.usage==MTLTextureUsageShaderRead && d.pixelFormat==MTLPixelFormatBGRA8Unorm) {
+   NmbTextureDescriptor drawn=descriptor;drawn.usage|=MTLTextureUsageRenderTarget;
+-  handle=nmb_texture_new_on_buffer(buffer.handle,&drawn,offset,packed?5056:row,surface);
++  handle=planar?nmb_texture_new_on_iosurface(buffer.handle,&drawn,offset,packed?5056:row,true):nmb_texture_new_on_buffer(buffer.handle,&drawn,offset,packed?5056:row,surface);
+  }
+- if(!handle)handle=nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,packed?5056:row,surface);
++ if(!handle)handle=planar?nmb_texture_new_on_iosurface(buffer.handle,&descriptor,offset,packed?5056:row,true):nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,packed?5056:row,surface);
+  if(surface && d.width==1125 && d.height==2436) {   // spes: is the kernel's mark of a compressed screen (0190) seen here?
+   static std::atomic<unsigned> told{0};
+   if(told++<12)NBLOG(@"native-metal: screen-sized surface rows %lu%s usage %lu: %s",(unsigned long)row,packed?" compressed":"",(unsigned long)d.usage,handle?"made":"refused");
+@@ -2404,20 +2405,30 @@
+ // The surface's pages are the texels: its mapping in this process is imported without a copy (pinned by the kernel, mapped into the GPU's
+ // 4 KiB context by Turnip), so every process that imports the surface renders and samples the same memory.
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane {
+- if(!surface || !d || plane || IOSurfaceGetPlaneCount(surface))return nil;
++ if(!surface || !d)return nil;
++ const size_t planes=IOSurfaceGetPlaneCount(surface);
++ if(planes ? plane>=planes : plane!=0)return nil;
+  noRotatedScreenTextures();
+  void *base=IOSurfaceGetBaseAddress(surface);const size_t page=(size_t)getpagesize(),allocation=IOSurfaceGetAllocSize(surface);
+  if(!page || (page&(page-1)) || !base || ((uintptr_t)base&(page-1)) || !allocation || allocation>SIZE_MAX-(page-1))return nil;
+  const size_t bytes=(allocation+page-1)&~(page-1);
++ size_t offset=0,row=IOSurfaceGetBytesPerRow(surface);
++ if(planes) {
++  void *planeBase=IOSurfaceGetBaseAddressOfPlane(surface,plane);
++  if(!planeBase || (uintptr_t)planeBase<(uintptr_t)base)return nil;
++  offset=(size_t)((uintptr_t)planeBase-(uintptr_t)base);
++  row=IOSurfaceGetBytesPerRowOfPlane(surface,plane);
++  if(offset>=bytes || !row)return nil;
++ }
+  NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer)return nil;
+- NBTexture *texture=textureOnBuffer(buffer,d,0,IOSurfaceGetBytesPerRow(surface),true);
++ NBTexture *texture=textureOnBuffer(buffer,d,offset,row,true,planes>0);
+  if(!texture) {   // spes: which surface, and who asked (the first few)
+   static std::atomic<unsigned> said{0};
+   if(said++<6) {
+-   NBLOG(@"native-metal: refused surface %u is %zux%zu bpr %zu fmt %x size %zu, asked as %lux%lu fmt %lu usage %lu",
++   NBLOG(@"native-metal: refused surface %u is %zux%zu bpr %zu fmt %x size %zu plane %lu/%zu off %zu row %zu, asked as %lux%lu fmt %lu usage %lu",
+          IOSurfaceGetID(surface),IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),IOSurfaceGetBytesPerRow(surface),
+-         (unsigned)IOSurfaceGetPixelFormat(surface),IOSurfaceGetAllocSize(surface),(unsigned long)d.width,(unsigned long)d.height,
+-         (unsigned long)d.pixelFormat,(unsigned long)d.usage);
++         (unsigned)IOSurfaceGetPixelFormat(surface),IOSurfaceGetAllocSize(surface),(unsigned long)plane,planes,offset,row,
++         (unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat,(unsigned long)d.usage);
+    void *frames[14];const int count=backtrace(frames,14);
+    for(int i=1;i<count;i++) {
+     Dl_info info;if(!dladdr(frames[i],&info) || !info.dli_fname)continue;
+@@ -2427,7 +2438,7 @@
+   }
+   return nil;
+  }
+- texture.surface=(IOSurfaceRef)CFRetain(surface);return (id<MTLTexture>)texture;
++ texture.surface=(IOSurfaceRef)CFRetain(surface);texture.surfacePlane=plane;return (id<MTLTexture>)texture;
+ }
+ - (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)error {
+  const void *bytes=nullptr;size_t size=0;dispatch_data_t mapped=dispatch_data_create_map(data,&bytes,&size);

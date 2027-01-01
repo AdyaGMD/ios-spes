@@ -1,0 +1,25 @@
+spes: TU_SPES_LINEAR=1 forces linear tiling on non-depth/stencil images (isolates TILE6_3 tiling bugs)
+
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -762,6 +762,20 @@
+    if (TU_DEBUG(NOUBWC)) {
+       image->ubwc_enabled = false;
+    }
++
++   /* SPES: TU_SPES_LINEAR=1 forces linear tiling on non-depth/stencil images
++    * (isolating TILE6_3 tiling bugs from UBWC/GMEM/copy bugs). */
++   static int spes_linear = -1;
++   if (spes_linear < 0) {
++      const char *e = getenv("TU_SPES_LINEAR");
++      spes_linear = (e && e[0] && e[0] != '0') ? 1 : 0;
++      if (spes_linear)
++         fprintf(stderr, "SPES Turnip: TU_SPES_LINEAR=1 forcing linear tiling\n");
++   }
++   if (spes_linear && !vk_format_is_depth_or_stencil(image->vk.format)) {
++      image->ubwc_enabled = false;
++      image->force_linear_tile = true;
++   }
+ 
+    return VK_SUCCESS;
+ }
