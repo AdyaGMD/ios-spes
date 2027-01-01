@@ -57,6 +57,17 @@ int main(void){
  return 0;}
 ''')
 
+    def test_no_phystokv_of_pool_memory(self):
+        # 0188: it panics for memory that is not XNU's; a submission from a 2 MiB block was refused
+        gpu = (XNU / 'bsd/dev/spes_gpu_backend.h').read_text()
+        service = (XNU / 'iokit/Kernel/arm/RedwoodGPU.cpp').read_text()
+        calls = [l for t in (gpu, service) for l in t.splitlines() if re.search(r'phystokv\((?!uint64_t)', l)]
+        self.assertEqual(len(calls), 2, calls)
+        for line in calls:
+            self.assertRegex(line, r'pool *(!= 0)? *\? *pool *: *\(vm_offset_t\) *phystokv')
+        submit = gpu[gpu.index('uint32_t redwood_gpu_submit('):]
+        self.assertNotIn('spes_gpu_leaf(', submit)
+
     def test_page_tables(self):
         source = (XNU / 'bsd/dev/spes_gpu_backend.h').read_text()
         start = source.index('#define SPES_GPU_BASE')
@@ -112,10 +123,10 @@ int main(void){
    ++n;
   }else if(n){unsigned k=(unsigned)rand()%n;uint64_t a;
    assert(redwood_gpu_unmap(live[k].va,live[k].size));
-   for(uint64_t o=0;o<live[k].size;o+=4096)assert(!walk(live[k].va+o,&a));
+   for(uint64_t o=0;o<live[k].size;o+=4096)assert(!walk(live[k].va+o,&a) && !spes_gpu_physical(live[k].va+o));
    redwood_gpu_address_free(live[k].va,live[k].size);live[k]=live[--n];}
   if(round%50==0)for(unsigned k=0;k<n;++k){uint64_t at=live[k].va;for(int r=0;r<live[k].runs;++r)for(uint64_t o=0;o<live[k].len[r];o+=4096,at+=4096){
-   uint64_t a=0;assert(walk(at,&a)==live[k].pa[r]+o);assert((a&~2ull)==(0xe45ull|(live[k].ro?0x80:0)));}}
+   uint64_t a=0;assert(walk(at,&a)==live[k].pa[r]+o);assert(spes_gpu_physical(at+12)==live[k].pa[r]+o+12);assert((a&~2ull)==(0xe45ull|(live[k].ro?0x80:0)));}}
  }
  assert(sg_contig.blocks>100 && sg_contig.runs16>1000);
  assert(!redwood_gpu_map_run(SPES_GPU_BASE+SPES_GPU_SIZE,0x100000000ull,4096,false));

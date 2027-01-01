@@ -1,0 +1,126 @@
+spes: submissions from a 2 MiB block are accepted, and the pool's memory is read through its own mapping (phystokv panics)
+
+diff --git a/bsd/dev/spes_gpu_backend.h b/bsd/dev/spes_gpu_backend.h
+index 43a313e..d481cdd 100644
+--- a/bsd/dev/spes_gpu_backend.h
++++ b/bsd/dev/spes_gpu_backend.h
+@@ -119,6 +119,14 @@ static uint64_t *spes_gpu_leaf(uint64_t address, bool create) {
+  }
+  return sg.tables[index]?&sg.tables[index][(address>>12)&511]:NULL;
+ }
++/* 0188: the physical address the GPU reaches at this one, 0 if none: through a 2 MiB block or a table. */
++static uint64_t spes_gpu_physical(uint64_t address) {
++ if(address<SPES_GPU_BASE || address>=SPES_GPU_BASE+SPES_GPU_SIZE)return 0;
++ uint64_t entry=sg.l2[(address-SPES_GPU_BASE)>>21];
++ if((entry&3)==1)return (entry&0xfffe00000ull)|(address&(SPES_GPU_LARGE-1));
++ const uint64_t *leaf=spes_gpu_leaf(address,false);
++ return leaf && (*leaf&1)?(*leaf&0xffffff000ull)|(address&4095):0;
++}
+ /* 0176: how much of what is mapped is physically contiguous (would larger SMMU pages help?). */
+ static struct { uint64_t address,physical,pages,follow,runs16,blocks; uint32_t run; } sg_contig;
+ bool redwood_gpu_map(uint64_t address,uint64_t physical,bool ro) {
+@@ -309,15 +317,17 @@ static int sg_time=-1;
+  * bin, 6 resolve, 8 compute). Read-only; it never changes what is queued.
+  */
+ extern vm_map_address_t phystokv(uint64_t pa);   /* osfmk/arm pmap (pmap_paddr_t = uint64_t) */
++extern vm_offset_t spes_pool_kernel(uint64_t physical);   /* iokit/Kernel/arm/SpesPool.cpp */
+ static struct {
+  uint64_t words, draws, vertices, indirect, dispatches, groups, blits, pixels, ibs, fills, fill_pixels;
+  uint32_t mode[16], dst_tl, dst_br, blit_cntl, bad;
+ } sgc;
+ static int sg_census=-1;
+ static bool spes_gpu_word(uint64_t address,uint32_t *value){
+- uint64_t *leaf=spes_gpu_leaf(address,false);
+- if(!leaf || !(*leaf&1))return false;
+- *value=*(volatile uint32_t *)(phystokv((*leaf&0xffffff000ull)|(address&4095)));
++ uint64_t physical=spes_gpu_physical(address);
++ if(!physical)return false;
++ vm_offset_t pool=spes_pool_kernel(physical);      /* (phystokv panics for what is not XNU's) */
++ *value=*(volatile uint32_t *)(pool?pool:(vm_offset_t)phystokv(physical));
+  return true;
+ }
+ static void spes_gpu_census(uint64_t address,uint32_t words,unsigned depth){
+@@ -432,8 +442,7 @@ uint32_t redwood_gpu_submit(const uint64_t *addresses,const uint32_t *words,uint
+   if(spes_gpu_owner(addresses[i],(uint64_t)words[i]*4)<0)return spes_gpu_reject("no buffer",i,addresses[i],words[i]);
+   uint64_t end=addresses[i]+(uint64_t)words[i]*4;
+   for(uint64_t page=addresses[i]&~4095ull;page<end;page+=4096){
+-   uint64_t *leaf=spes_gpu_leaf(page,false);
+-   if(!leaf || !(*leaf&1))return spes_gpu_reject("unmapped page",i,addresses[i],words[i]);
++   if(!spes_gpu_physical(page))return spes_gpu_reject("unmapped page",i,addresses[i],words[i]);
+   }
+   commands[n++]=0x70bf8003;commands[n++]=(uint32_t)addresses[i];
+   commands[n++]=(uint32_t)(addresses[i]>>32);commands[n++]=words[i];
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 779df4e..0f94b23 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -448,6 +448,15 @@ extern "C" boolean_t pmap_valid_page(ppnum_t pn);
+ extern "C" boolean_t pmap_is_modified(ppnum_t pn);
+ extern "C" void pmap_clear_modify(ppnum_t pn);
+ 
++/* 0188: the kernel's map of all its memory does not have the pool's, and phystokv panics for an address outside it. */
++static void *
++kernelView(uint64_t physical)
++{
++	vm_offset_t pool = spes_pool_kernel(physical);
++
++	return (void *)(pool != 0 ? pool : (vm_offset_t)phystokv(physical));
++}
++
+ /*
+  * Boot-arg gpu_modpush (default 1): a surface or host buffer in memory XNU manages is pushed out of
+  * the cache page by page, only the pages the processor has written since the last push (pmap's
+@@ -477,7 +486,7 @@ pushModified(IOMemoryDescriptor * memory, uint64_t size, uint64_t * pushed)
+ 			if (pmap_valid_page(pn) && !pmap_is_modified(pn)) {
+ 				continue;
+ 			}
+-			redwood_gpu_to_memory((void *)phystokv(page), PAGE_SIZE);
++			redwood_gpu_to_memory(kernelView(page), PAGE_SIZE);
+ 			if (pmap_valid_page(pn)) {
+ 				pmap_clear_modify(pn);
+ 			}
+@@ -504,7 +513,7 @@ hostPush(IOMemoryDescriptor * memory, uint64_t size)
+ 			break;
+ 		}
+ 		length = MIN(length, size - offset);
+-		redwood_gpu_to_memory((void *)phystokv(phys), length);
++		redwood_gpu_to_memory(kernelView(phys), length);
+ 		offset += length;
+ 	}
+ }
+diff --git a/iokit/Kernel/arm/SpesPool.cpp b/iokit/Kernel/arm/SpesPool.cpp
+index 0ab9037..b0de3da 100644
+--- a/iokit/Kernel/arm/SpesPool.cpp
++++ b/iokit/Kernel/arm/SpesPool.cpp
+@@ -148,6 +148,17 @@ SpesPoolMemory::free(void)
+ 	}
+ }
+ 
++vm_offset_t
++spes_pool_kernel(uint64_t physical)
++{
++	for (int i = 0; i < 2; i++) {
++		if (physical >= gPools[i].base && physical - gPools[i].base < gPools[i].units * POOL_UNIT) {
++			return gPoolMap[i] != 0 ? gPoolMap[i] + (vm_offset_t)(physical - gPools[i].base) : 0;
++		}
++	}
++	return 0;
++}
++
+ void
+ spes_pool_report(uint64_t used[2], uint32_t refused[2])
+ {
+diff --git a/iokit/Kernel/arm/SpesPool.h b/iokit/Kernel/arm/SpesPool.h
+index a57adc9..f5aab3a 100644
+--- a/iokit/Kernel/arm/SpesPool.h
++++ b/iokit/Kernel/arm/SpesPool.h
+@@ -27,6 +27,9 @@ public:
+ 	uint8_t * bytes(void) const;
+ };
+ 
++/* 0188: where the kernel has this pool memory mapped; 0 if the address is not the pool's (phystokv panics for it). */
++extern "C" vm_offset_t spes_pool_kernel(uint64_t physical);
++
+ /* What is in use, in KiB, and how often there was no room: for the log. */
+ void spes_pool_report(uint64_t used[2], uint32_t refused[2]);
+ #endif /* SWEET */
