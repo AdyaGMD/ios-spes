@@ -1,0 +1,412 @@
+spes: keep held opaque fills across state updates, skip overwritten LoadAction::Load, and optional SPES_FAST_BAR (skip bar blur & lazy post-bar pass)
+
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -622,6 +622,7 @@
+ @public
+  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
+  uint64_t createdUs;
++ bool spesAfterBar;
+ }
+ @property(nonatomic) NmbCommandBuffer *handle;
+ @property(nonatomic,strong) NBQueue *queue;
+@@ -889,11 +890,24 @@
+ struct SpesDraw {
+  MTLPrimitiveType type;NSUInteger start,count;
+  NBBuffer *__strong indices;MTLIndexType indexType;NSUInteger indexOffset;NSInteger baseVertex;
++};
++struct SpesBound {NBBuffer *__strong buffer;NSUInteger offset;std::string bytes;};
++struct SpesState {
++ NBRenderPipeline *__strong pipeline;SpesBound vertex[8],fragment[8];NBTexture *__strong texture[8];id __strong sampler[8];
++ MTLScissorRect scissor;MTLViewport viewport;bool scissorSet,viewportSet;
+ };
+ struct SpesFill {
+  SpesDraw draw;NBRenderPipeline *__strong pipeline;NBBuffer *__strong vertices;NSUInteger offset;float box[4];
++ bool hasState;SpesState state;
+ };
+-static std::atomic<uint64_t> gSpesHeld{0},gSpesHidden{0};
++static std::atomic<uint64_t> gSpesHeld{0},gSpesHidden{0},gSpesLoadSkip{0};
++static bool spesFastBar() {
++ static const bool on=[]{const char *v=getenv("SPES_FAST_BAR");return v && *v=='1';}();
++ return on;
++}
++static bool spesIsBarSize(NSUInteger w,NSUInteger h) {
++ return (w==17 && h==629) || (w==5 && h==81) || (w==7 && h==83);
++}
+ extern "C" void native_bridge_metal_spes_fills(uint64_t out[2]) {out[0]=gSpesHeld;out[1]=gSpesHidden;}
+ /*
+  * spes: the finished wallpaper. Every full frame of a swipe starts with the same ~15 draws: the wallpaper's layers, blended over each other,
+@@ -903,11 +917,6 @@
+  * in a row share, up to its last big draw. Only plain picture draws from textures that are no IOSurface (apps draw into those unseen).
+  * SPES_WALL=0 turns it off.
+  */
+-struct SpesBound {NBBuffer *__strong buffer;NSUInteger offset;std::string bytes;};
+-struct SpesState {
+- NBRenderPipeline *__strong pipeline;SpesBound vertex[8],fragment[8];NBTexture *__strong texture[8];id __strong sampler[8];
+- MTLScissorRect scissor;MTLViewport viewport;bool scissorSet,viewportSet;
+-};
+ struct SpesWallDraw {SpesDraw draw;SpesState state;};
+ static struct {
+  std::mutex lock;
+@@ -943,7 +952,8 @@
+ }
+ @interface NBRenderEncoder : NBEncoder {
+  @public
+- NmbRenderPassDescriptor _pass;bool _again,_odd,_second;   // what the pass was begun with; may be begun again; state not kept in _now; second attachment used
++ NmbRenderPassDescriptor _pass;bool _again,_odd,_second,_spesDrew,_spesDrop,_spesLazy;   // what the pass was begun with; may be begun again; state not kept in _now; second attachment used; a draw was issued; dropped tiny bar blur pass; deferred post-bar pass
++ uint64_t _spesW,_spesH;int _spesLoad0,_spesStore0;
+  int _wall;                                   // 0: no, 1: the pass's first draws are looked at
+  bool _wallHolding;
+  @private
+@@ -958,27 +968,59 @@
+ - (void)spesFlush;
+ @end
+ @implementation NBRenderEncoder
++- (bool)spesMaterialize {
++ if(!_spesLazy)return self.handle!=nullptr;
++ _spesLazy=false;
++ NBCommandBuffer *cb=self.commandBuffer;
++ if(cb.committed){[cb refuse:@"renderCommandEncoder after commit"];return false;}
++ const uint64_t pixels=_spesW*_spesH;
++ if(pixels) {
++  gPasses++;gPassPixels+=pixels;cb->encodedWork.passes++;cb->encodedWork.pixels+=pixels;
++  uint64_t seen=gBiggestPass.load();while(pixels>seen && !gBiggestPass.compare_exchange_weak(seen,pixels)){}
++  if(pixels>=2000000)gFullScreenPasses++;
++ }
++ NmbEncoder *h=nmb_render_encoder_new(cb.handle,&_pass);
++ if(!h){[cb refuse:[@"renderCommandEncoder: " stringByAppendingString:lastError()]];return false;}
++ self.handle=h;
++ [self spesApply:_now];
++ return true;
++}
+ // What is bound, as long as the pass's first draws are looked at.
+ - (void)buffer:(id<MTLBuffer>)b offset:(NSUInteger)o index:(NSUInteger)i stage:(uint32_t)stage {
++ if(_spesDrop)return;
+  if(_again && i<8 && stage){SpesBound &at=stage==1?_now.vertex[i]:_now.fragment[i];at.buffer=[(id)b isKindOfClass:[NBBuffer class]]?(NBBuffer *)b:nil;at.offset=o;at.bytes.clear();}
++ if(_spesLazy)return;
+  [super buffer:b offset:o index:i stage:stage];
+ }
+ - (void)offset:(NSUInteger)o index:(NSUInteger)i stage:(uint32_t)stage {
++ if(_spesDrop)return;
+  if(_again && i<8 && stage)(stage==1?_now.vertex[i]:_now.fragment[i]).offset=o;
++ if(_spesLazy)return;
+  [super offset:o index:i stage:stage];
+ }
+ - (void)bytes:(const void *)p length:(NSUInteger)n index:(NSUInteger)i stage:(uint32_t)stage {
++ if(_spesDrop)return;
+  if(_again && i<8 && stage && p){SpesBound &at=stage==1?_now.vertex[i]:_now.fragment[i];at.buffer=nil;at.offset=0;at.bytes.assign((const char *)p,n);}
++ if(_spesLazy)return;
+  [super bytes:p length:n index:i stage:stage];
+ }
+ - (void)texture:(id<MTLTexture>)t index:(NSUInteger)i stage:(uint32_t)stage {
++ if(_spesDrop)return;
+  if(_again && i<8 && stage==2)_now.texture[i]=[(id)t isKindOfClass:[NBTexture class]]?(NBTexture *)t:nil;
++ if(_spesLazy)return;
+  [super texture:t index:i stage:stage];
+ }
+ - (void)sampler:(id<MTLSamplerState>)t index:(NSUInteger)i stage:(uint32_t)stage {
++ if(_spesDrop)return;
+  if(_again && i<8 && stage==2)_now.sampler[i]=(id)t;
++ if(_spesLazy)return;
+  [super sampler:t index:i stage:stage];
+ }
++- (void)fence:(id<MTLFence>)fence stages:(uint64_t)stages update:(bool)update {
++ if(_spesDrop)return;
++ if(_spesLazy && ![self spesMaterialize])return;
++ [super fence:fence stages:stages update:update];
++}
+ - (void)spesApply:(const SpesState &)st {
+  if(st.pipeline)nmb_render_set_pipeline(self.handle,st.pipeline.handle);
+  for(unsigned i=0;i<8;i++) {
+@@ -1200,6 +1242,7 @@
+  SpesState st=model->state;st.texture[3]=(NBTexture *)picture;st.vertex[1].buffer=(NBBuffer *)quad;st.vertex[1].offset=0;
+  [self spesApply:st];
+  if(spesDrawsFile()){spesCount++;spesDraws+=" 6v KEPT wallpaper\n";}
++ _spesDrew=true;
+  const bool drawn=nmb_render_draw(self.handle,MTLPrimitiveTypeTriangle,0,6,1,0);
+  if(!drawn){[self spesWallBreak];return true;}
+  _held.clear();_wallHolding=false;[self spesApply:_now];
+@@ -1207,14 +1250,15 @@
+ }
+ - (void)spesWallOpen {
+  static const bool small=[]{const char *v=getenv("SPES_SMALL_CUBE");return !(v && *v=='0');}();
+- _wall=1;_again=true;_odd=!small;
++ _wall=1;_again=true;_odd=!small;_spesDrew=false;
+  std::lock_guard<std::mutex> lock(gWall.lock);
+  if(!gWall.want.empty())_wallGoal=gWall.want;else if(gWall.state==2)_wallGoal=gWall.keys;
+  _wallHolding=!_wallGoal.empty();
+  static uint64_t passes=0;
+- if(++passes%3000==0)NBLOG(@"native-metal: wallpaper kept: used %llu, broken off %llu, made %llu, state %d; small colour tables %llu, not %llu",(unsigned long long)gWall.used,(unsigned long long)gWall.broken,(unsigned long long)gWall.made,gWall.state,(unsigned long long)gSpesSmall.load(),(unsigned long long)gSpesSmallNot.load());
++ if(++passes%1500==0)NBLOG(@"native-metal: wallpaper kept: used %llu, broken off %llu, made %llu, state %d; small colour tables %llu, not %llu; fills held %llu hidden %llu loadskip %llu",(unsigned long long)gWall.used,(unsigned long long)gWall.broken,(unsigned long long)gWall.made,gWall.state,(unsigned long long)gSpesSmall.load(),(unsigned long long)gSpesSmallNot.load(),(unsigned long long)gSpesHeld.load(),(unsigned long long)gSpesHidden.load(),(unsigned long long)gSpesLoadSkip.load());
+ }
+ - (void)endEncoding {
++ if(_spesDrop || _spesLazy)return;
+  [self spesWallBreak];[self spesWallLearn];[self spesFlush];
+  if(!_second && self.handle && spesWallOn())nmb_render_color_unused(self.handle,1);
+  [super endEncoding];
+@@ -1224,9 +1268,11 @@
+ // on. The runtime records nothing for a refused draw and keeps the previous state for a refused pipeline (metal2vulkan-runtime render.rs),
+ // so the draws after a refused pipeline are skipped too, until a pipeline is accepted.
+ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
++ if(_spesDrop)return;
+  if([(id)state isKindOfClass:[NBRenderPipeline class]] && state==(id)_pipeline && !_skipDraws)return;
+  _pipeline=nil;
+  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){_skipDraws=YES;noteSkipped(state?@"foreign render pipeline":@"nil render pipeline",false);return;}
++ if(_spesLazy){_skipDraws=NO;_pipeline=(NBRenderPipeline *)state;_now.pipeline=_pipeline;return;}
+  if(!nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle])) {
+   _skipDraws=YES;noteSkipped([@"setRenderPipelineState: " stringByAppendingString:lastError()],false);return;
+  }
+@@ -1272,6 +1318,7 @@
+  box[0]=x0;box[1]=y0;box[2]=x1;box[3]=y1;return true;
+ }
+ - (bool)spesIssue:(const SpesDraw &)d {
++ _spesDrew=true;
+  [self spesDraw:(unsigned)d.count];
+  return d.indices?nmb_render_draw_indexed(self.handle,d.type,(uint32_t)d.count,d.indexType,d.indices.handle,d.indexOffset,1,(int32_t)d.baseVertex,0):
+      nmb_render_draw(self.handle,d.type,(uint32_t)d.start,(uint32_t)d.count,1,0);
+@@ -1283,12 +1330,18 @@
+  const std::string pipe=spesPipe;
+  for(const SpesFill &f:fills) {
+   if(spesDrawsFile())spesPipe=f.pipeline.spesName?f.pipeline.spesName.UTF8String:"?";
+-  if(!nmb_render_set_pipeline(self.handle,f.pipeline.handle) || !nmb_encoder_set_buffer(self.handle,1,f.vertices.handle,f.offset,1) ||
++  if(f.hasState) {
++   [self spesApply:f.state];
++   if(![self spesIssue:f.draw])noteSkipped([@"held fill: " stringByAppendingString:lastError()],true);
++  } else if(!nmb_render_set_pipeline(self.handle,f.pipeline.handle) || !nmb_encoder_set_buffer(self.handle,1,f.vertices.handle,f.offset,1) ||
+      ![self spesIssue:f.draw])noteSkipped([@"held fill: " stringByAppendingString:lastError()],true);
+  }
+  spesPipe=pipe;
+- if(_pipeline)nmb_render_set_pipeline(self.handle,_pipeline.handle);
+- if(_vertices)nmb_encoder_set_buffer(self.handle,1,_vertices.handle,_verticesOffset,1);
++ if(_again)[self spesApply:_now];
++ else {
++  if(_pipeline)nmb_render_set_pipeline(self.handle,_pipeline.handle);
++  if(_vertices)nmb_encoder_set_buffer(self.handle,1,_vertices.handle,_verticesOffset,1);
++ }
+ }
+ // Whether the draw is taken care of: a fill, kept for later. Else the held ones it does not hide have been drawn.
+ - (bool)spesHold:(const SpesDraw &)d instances:(NSUInteger)instances {
+@@ -1298,10 +1351,28 @@
+  if(!kind || ![self spesBox:box of:d]){[self spesFlush];return false;}
+  for(size_t i=0;i<_fills.size();) {
+   const float *b=_fills[i].box;
+-  if(box[0]<=b[0] && box[1]<=b[1] && box[2]>=b[2] && box[3]>=b[3]){gSpesHidden++;_fills.erase(_fills.begin()+(long)i);}else i++;
++  float fx0=b[0],fy0=b[1],fx1=b[2],fy1=b[3];
++  if(_fills[i].hasState && _fills[i].state.scissorSet) {
++   const MTLScissorRect &fs=_fills[i].state.scissor;
++   fx0=std::max(fx0,(float)fs.x);fy0=std::max(fy0,(float)fs.y);
++   fx1=std::min(fx1,(float)(fs.x+fs.width));fy1=std::min(fy1,(float)(fs.y+fs.height));
++  }
++  const bool scissorOk=!_scissorSet || ((float)_scissor.x<=fx0 && (float)_scissor.y<=fy0 &&
++      (float)(_scissor.x+_scissor.width)>=fx1 && (float)(_scissor.y+_scissor.height)>=fy1);
++  if(scissorOk && box[0]<=fx0 && box[1]<=fy0 && box[2]>=fx1 && box[3]>=fy1){gSpesHidden++;_fills.erase(_fills.begin()+(long)i);}else i++;
+  }
+- if(kind!=1 || _fills.size()>=8){[self spesFlush];return false;}
++ if(kind!=1 || _fills.size()>=8){
++  if(!_spesDrew && _again && _fills.empty() && _pass.colors[0].load==MTLLoadActionLoad &&
++     box[0]<=0 && box[1]<=0 && box[2]>=1125 && box[3]>=2436 &&
++     (!_scissorSet || (_scissor.x==0 && _scissor.y==0 && _scissor.width>=1125 && _scissor.height>=2436)) &&
++     (!_viewportSet || (_viewport.originX<=0 && _viewport.originY<=0 && _viewport.originX+_viewport.width>=1125 && _viewport.originY+_viewport.height>=2436))) {
++   nmb_render_color_unused(self.handle,0x100);
++   gSpesLoadSkip++;
++  }
++  [self spesFlush];return false;
++ }
+  SpesFill f;f.draw=d;f.pipeline=_pipeline;f.vertices=_vertices;f.offset=_verticesOffset;memcpy(f.box,box,sizeof box);
++ f.hasState=_again;if(_again)f.state=_now;
+  _fills.push_back(f);gSpesHeld++;return true;
+ }
+ // SPES_METAL_DRAWS: sums of what a draw is given (its vertices, the first bytes of its fragment inputs), its clip and the area it covers.
+@@ -1345,8 +1416,8 @@
+  return !_skipDraws;
+ }
+ - (void)spesVertices:(id<MTLBuffer>)b offset:(NSUInteger)o at:(NSUInteger)i {
+- if(i==1){_vertices=[(id)b isKindOfClass:[NBBuffer class]]?(NBBuffer *)b:nil;_verticesOffset=o;if(!_vertices)[self spesFlush];}
+- else [self spesFlush];
++ if(i==1){_vertices=[(id)b isKindOfClass:[NBBuffer class]]?(NBBuffer *)b:nil;_verticesOffset=o;if(!_vertices && !_again)[self spesFlush];}
++ else if(!_again)[self spesFlush];
+  if(i<8)_vertexBytes[i].clear();
+ }
+ // SPES_METAL_DRAWS: the first bytes of a fragment buffer, for spesMatrix
+@@ -1360,7 +1431,7 @@
+ - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self spesVertices:b offset:o at:i];[self buffer:b offset:o index:i stage:1];}
+ - (void)setFragmentBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self spesKeep:b offset:o at:i];[self buffer:b offset:o index:i stage:2];}
+ - (void)setVertexBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {
+- if(i==1)_verticesOffset=o;else [self spesFlush];
++ if(i==1)_verticesOffset=o;else if(!_again)[self spesFlush];
+  [self offset:o index:i stage:1];
+ }
+ - (void)setFragmentBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i {[self offset:o index:i stage:2];}
+@@ -1373,7 +1444,7 @@
+ - (void)setVertexBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {
+  if(i==1)_vertices=nil;
+  if(i<8 && n && n<=512 && _vertexBytes[i].size()==n && !memcmp(_vertexBytes[i].data(),p,n))return;   // the same again: nothing to do
+- [self spesFlush];
++ if(!_again)[self spesFlush];
+  if(i<8){if(n<=512 && p)_vertexBytes[i].assign((const char *)p,n);else _vertexBytes[i].clear();}
+  [self bytes:p length:n index:i stage:1];
+ }
+@@ -1381,7 +1452,7 @@
+  if(i<8 && p && spesDrawsFile())_fragmentBytes[i].assign((const char *)p,std::min<size_t>(n,160));
+  [self bytes:p length:n index:i stage:2];
+ }
+-- (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {[self spesFlush];[self texture:t index:i stage:1];}
++- (void)setVertexTexture:(id<MTLTexture>)t atIndex:(NSUInteger)i {if(!_again)[self spesFlush];[self texture:t index:i stage:1];}
+ - (void)spesTexture:(id<MTLTexture>)t at:(NSUInteger)i {
+  if(i>=4 || !spesDrawsFile())return;
+  char text[96];text[0]=0;
+@@ -1395,6 +1466,8 @@
+ - (void)setVertexSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {[self sampler:s index:i stage:1];}
+ - (void)setFragmentSamplerState:(id<MTLSamplerState>)s atIndex:(NSUInteger)i {[self sampler:s index:i stage:2];}
+ - (void)setDepthStencilState:(id<MTLDepthStencilState>)state {
++ if(_spesDrop)return;
++ if(_spesLazy && ![self spesMaterialize])return;
+  [self spesWallBreak];
+  if(state)_odd=true;
+  [self spesFlush];
+@@ -1403,33 +1476,43 @@
+ }
+ - (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode {(void)depthClipMode;}
+ - (void)setViewport:(MTLViewport)v {
++ if(_spesDrop)return;
+  if(_viewportSet && !memcmp(&v,&_viewport,sizeof v))return;
+- [self spesFlush];_viewport=v;_viewportSet=YES;if(_again){_now.viewport=v;_now.viewportSet=true;}
++ if(!_again)[self spesFlush];_viewport=v;_viewportSet=YES;if(_again){_now.viewport=v;_now.viewportSet=true;}
++ if(_spesLazy)return;
+  const double values[6]={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
+  [self check:nmb_render_set_viewport(self.handle,values) what:"setViewport"];
+ }
+ - (void)setScissorRect:(MTLScissorRect)r {
++ if(_spesDrop)return;
+  if(_scissorSet && !memcmp(&r,&_scissor,sizeof r))return;
+- [self spesFlush];_scissor=r;_scissorSet=YES;if(_again){_now.scissor=r;_now.scissorSet=true;}
++ if(!_again)[self spesFlush];_scissor=r;_scissorSet=YES;if(_again){_now.scissor=r;_now.scissorSet=true;}
++ if(_spesLazy)return;
+  const uint64_t values[4]={r.x,r.y,r.width,r.height};
+  [self check:nmb_render_set_scissor(self.handle,values) what:"setScissorRect"];
+ }
+ // The runtime takes cull mode, winding and fill mode together; this encoder keeps Metal's defaults until each is set.
+ - (void)raster {
++ if(_spesDrop)return;
++ if(_spesLazy && ![self spesMaterialize])return;
+  [self spesFlush];
+  NSNumber *cull=objc_getAssociatedObject(self,"cull"),*winding=objc_getAssociatedObject(self,"winding"),*fill=objc_getAssociatedObject(self,"fill");
+  _odd=true;
+  [self check:nmb_render_set_raster(self.handle,cull.unsignedLongLongValue,winding.unsignedLongLongValue,fill.unsignedLongLongValue) what:"raster state"];
+ }
+-- (void)setCullMode:(MTLCullMode)m {objc_setAssociatedObject(self,"cull",@(m),OBJC_ASSOCIATION_RETAIN);[self raster];}
+-- (void)setFrontFacingWinding:(MTLWinding)w {objc_setAssociatedObject(self,"winding",@(w),OBJC_ASSOCIATION_RETAIN);[self raster];}
+-- (void)setTriangleFillMode:(MTLTriangleFillMode)f {objc_setAssociatedObject(self,"fill",@(f),OBJC_ASSOCIATION_RETAIN);[self raster];}
++- (void)setCullMode:(MTLCullMode)m {if(_spesDrop)return;objc_setAssociatedObject(self,"cull",@(m),OBJC_ASSOCIATION_RETAIN);[self raster];}
++- (void)setFrontFacingWinding:(MTLWinding)w {if(_spesDrop)return;objc_setAssociatedObject(self,"winding",@(w),OBJC_ASSOCIATION_RETAIN);[self raster];}
++- (void)setTriangleFillMode:(MTLTriangleFillMode)f {if(_spesDrop)return;objc_setAssociatedObject(self,"fill",@(f),OBJC_ASSOCIATION_RETAIN);[self raster];}
+ - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
++ if(_spesDrop)return;
++ if(_spesLazy && ![self spesMaterialize])return;
+  [self spesFlush];
+  [self check:nmb_render_set_depth_bias(self.handle,bias,slope,clamp) what:"setDepthBias"];
+ }
+-- (void)setLineWidth:(float)width {[self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"];}
++- (void)setLineWidth:(float)width {if(_spesDrop)return;if(_spesLazy && ![self spesMaterialize])return;[self check:nmb_render_set_line_width(self.handle,width) what:"setLineWidth"];}
+ - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset {
++ if(_spesDrop)return;
++ if(_spesLazy && ![self spesMaterialize])return;
+  [self spesFlush];
+  [self check:nmb_render_set_visibility_mode(self.handle,mode,offset) what:"setVisibilityResultMode"];
+ }
+@@ -1444,16 +1527,23 @@
+ - (void)setTileBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i {(void)p;(void)n;(void)i;noteSkipped(@"tile shaders not supported",false);}
+ - (void)dispatchThreadsPerTile:(MTLSize)size {(void)size;noteSkipped(@"tile shaders not supported",false);}
+ - (void)dispatchThreadsPerTile:(MTLSize)size inRegion:(MTLRegion)region {(void)size;(void)region;noteSkipped(@"tile shaders not supported",false);}
+-- (void)setStencilReferenceValue:(uint32_t)v {[self check:nmb_render_set_stencil_reference(self.handle,v,v) what:"setStencilReferenceValue"];}
++- (void)setStencilReferenceValue:(uint32_t)v {if(_spesDrop)return;if(_spesLazy && ![self spesMaterialize])return;[self check:nmb_render_set_stencil_reference(self.handle,v,v) what:"setStencilReferenceValue"];}
+ - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b {
++ if(_spesDrop)return;
++ if(_spesLazy && ![self spesMaterialize])return;
+  [self check:nmb_render_set_stencil_reference(self.handle,f,b) what:"setStencilReferenceValues"];
+ }
+ - (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
++ if(_spesDrop)return;
++ if(_spesLazy && ![self spesMaterialize])return;
+  [self spesWallBreak];
+  _odd=true;
+  const float c[4]={r,g,b,a};[self check:nmb_render_set_blend_color(self.handle,c) what:"setBlendColor"];
+ }
+ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
++ if(_spesDrop)return;
++ if(spesFastBar() && _again && _now.texture[3] && _now.texture[3].width==17 && _now.texture[3].height==629)return;
++ if(_spesLazy && ![self spesMaterialize])return;
+  gDraws++;self.commandBuffer->encodedWork.draws++;
+  if(![self drawAllowed])return;
+  if(_pipeline.spesLuma && spesNoLuma())return;
+@@ -1462,6 +1552,7 @@
+  if([self spesHold:SpesDraw{t,s,n,nil,MTLIndexTypeUInt16,0,0} instances:b?0:i])return;
+  if(_pipeline.spesSecond)_second=true;
+  [self spesMatrix];[self spesDraw:(unsigned)n];
++ _spesDrew=true;
+  if(!nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b))noteSkipped([@"drawPrimitives: " stringByAppendingString:lastError()],true);
+ }
+ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i {
+@@ -1472,6 +1563,9 @@
+ }
+ - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
+                 instanceCount:(NSUInteger)i baseVertex:(NSInteger)v baseInstance:(NSUInteger)bi {
++ if(_spesDrop)return;
++ if(spesFastBar() && _again && _now.texture[3] && _now.texture[3].width==17 && _now.texture[3].height==629)return;
++ if(_spesLazy && ![self spesMaterialize])return;
+  gDraws++;self.commandBuffer->encodedWork.draws++;
+  if(![(id)b isKindOfClass:[NBBuffer class]]){noteSkipped(b?@"drawIndexedPrimitives: foreign index buffer":@"drawIndexedPrimitives: nil index buffer",true);return;}
+  [self.commandBuffer.resourceOwners addObject:b];
+@@ -1482,6 +1576,7 @@
+  if([self spesHold:SpesDraw{t,0,n,(NBBuffer *)b,k,o,v} instances:bi?0:i])return;
+  if(_pipeline.spesSecond)_second=true;
+  [self spesMatrix];[self spesDraw:(unsigned)n];
++ _spesDrew=true;
+  if(!nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi))
+   noteSkipped([@"drawIndexedPrimitives: " stringByAppendingString:lastError()],true);
+ }
+@@ -1707,17 +1802,23 @@
+  if(on)@synchronized(gInFlight){gSpesScreen=texture;}
+ }
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+- if(id<MTLTexture> target=d.colorAttachments[0].texture)
+-  if(target.width==1125 && target.height==2436 && [(id)target isKindOfClass:[NBTexture class]] && [(NBTexture *)target surface])spesScreen(target);
++ id<MTLTexture> c0=d.colorAttachments[0].texture;
++ if(c0 && c0.width==1125 && c0.height==2436 && [(id)c0 isKindOfClass:[NBTexture class]] && [(NBTexture *)c0 surface])spesScreen(c0);
++ if(spesFastBar() && c0 && spesIsBarSize(c0.width,c0.height)) {
++  spesAfterBar=true;
++  NBRenderEncoder *drop=[NBRenderEncoder new];drop->_spesDrop=true;drop.commandBuffer=self;
++  return (id<MTLRenderCommandEncoder>)drop;
++ }
++ bool deferPostBar=spesFastBar() && spesAfterBar && c0 && c0.width==1125 && c0.height==2436 &&
++  d.colorAttachments[0].loadAction==MTLLoadActionLoad && d.colorAttachments[0].storeAction==MTLStoreActionStore &&
++  !d.depthAttachment.texture && !d.stencilAttachment.texture && !d.visibilityResultBuffer;
++ spesAfterBar=false;
+  NmbRenderPassDescriptor pass={};
+- {
+-  id<MTLTexture> first=d.colorAttachments[0].texture;
+-  if(first) {
+-   const uint64_t pixels=(uint64_t)first.width*first.height;
+-   gPasses++;gPassPixels+=pixels;encodedWork.passes++;encodedWork.pixels+=pixels;
+-   uint64_t seen=gBiggestPass.load();while(pixels>seen && !gBiggestPass.compare_exchange_weak(seen,pixels)){}
+-   if(pixels>=2000000)gFullScreenPasses++;
+-  }
++ if(c0 && !deferPostBar) {
++  const uint64_t pixels=(uint64_t)c0.width*c0.height;
++  gPasses++;gPassPixels+=pixels;encodedWork.passes++;encodedWork.pixels+=pixels;
++  uint64_t seen=gBiggestPass.load();while(pixels>seen && !gBiggestPass.compare_exchange_weak(seen,pixels)){}
++  if(pixels>=2000000)gFullScreenPasses++;
+  }
+  auto attachment=[&](MTLRenderPassAttachmentDescriptor *a,NmbPassAttachment &out)->bool {
+   if(!a.texture)return true;
+@@ -1759,7 +1860,9 @@
+   spes->spesDraws+="\n";
+  }
+  spes->_pass=pass;
+- id<MTLTexture> c0=d.colorAttachments[0].texture;
++ spes->_spesW=c0?c0.width:0;spes->_spesH=c0?c0.height:0;
++ spes->_spesLoad0=c0?(int)d.colorAttachments[0].loadAction:-1;spes->_spesStore0=c0?(int)d.colorAttachments[0].storeAction:-1;
++ if(deferPostBar){spes->_spesLazy=true;spes->_again=true;spes.commandBuffer=self;return (id<MTLRenderCommandEncoder>)spes;}
+  if(spesWallOn() && c0 && d.colorAttachments[1].texture && c0.width==1125 && c0.height==2436 && c0.pixelFormat==MTLPixelFormatBGRA8Unorm && [(NBTexture *)c0 surface])[spes spesWallOpen];
+  return [self encoder:spes handle:self.committed?nullptr:nmb_render_encoder_new(_handle,&pass) what:@"renderCommandEncoder"];
+ }

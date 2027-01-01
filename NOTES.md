@@ -1,4 +1,88 @@
-# START HERE: handoff to the next agent, 2027-01-01 (15:51)
+# START HERE: handoff to the next agent, 2027-01-01 (18:35)
+
+Phone: in OrangeFox recovery (`ro.product.device` == `spes`), running **`shim/out/spes-ios-graphics-all74.img`** (kernel `0198`
+`surface-shared-push-seed` + boot arg `spesgpucensus=0`, SHA256
+`d767782a3ccdaffcb5257c524ebcc580f742d21409055a6baf988de4609dfe55`, `591/607` bytes, `spesubwc=1`, `spesauto=140`).
+Focus: **constant 60 fps Home Screen AND Geometry Dash 60 fps** in **hands-free** loops; visual fixes parked, volume slider dropped.
+Full resolution only (`1125x2436`). Target 16.67 ms a frame.
+
+Observed (2027-01-01 speed runs `b93`–`b107`, logs in `research/loop/` and peeks in `research/loop/peek/`):
+- **`b93-gd-work`** (`all73`, `SPES_METAL_DRAWS=gd-draws.txt`, `peek-b93/gd-draws.txt` 4.6 MB, 6,999 unique ENCs):
+  - Home Screen (`<100 s`): `177` `1125×2436` ENCs (`103` `load 1`, `177` `store 1`), top by clipped px:
+    `PBGRABsovXm_TcmaA2LlnXhf` (`330.5 Mpx`, `n=472`), `PBGRAXm_TimgBvcmA2Xhfn_Isrc` (`200.1 Mpx`, `n=73`),
+    `PBGRAXm_A2Xhf` (`156.1 Mpx`, `n=78`), `PBGRAXm_TcmaA2LlnXhf` (`151.9 Mpx`, `n=175`),
+    `PBGRABsovXm_TimgA2Xhf_Isrc` (`131.0 Mpx`, `n=1831`).
+  - GD (`>110 s`): `1,746` `PBGRAXm_A2Xhf` full-screen fills, `1,705` `PBGRAXm_TimgA2Xhf_Ixrg` GD draws,
+    `520×2` `15×627` Home Indicator pill draws (`clip 24,905,15x627`, sampling `17×629`).
+- **`b94-gd-fills`–`b98-gd-rp7`** (`all73`, **`m2v/0012-spes-load-dont-care.patch`** + **`frontend/0012-spes-keep-held-fills.patch`**):
+  - `b96`: `fills held 4,929 hidden 4,808` (`1,566/1,566` = 100% dropped in GD).
+  - `b98`: exposed GD's exact 7-pass CB (`1125×2436`, `17×629`, `17×629`, `5×81`, `7×83`, `17×629`, `1125×2436`);
+    delta `1500→3000` passes: `1,648/1,648` fills hidden, `824/824` pass-1 `LOAD`s skipped (100%).
+- **`b99-gd-60fps`** (`all73`, `SPES_FAST_BAR=1` dropping draws inside `17×629`/`5×81`/`7×83` and `t3=17×629`):
+  - `231–243 f/5 s` (`175–187` `1v`, `3v` `48→2–10`, `0` `4v`), `ctc` `15.48 ms` mean (`19.9–23.8 ms` at tail), `scheduled = 3,962–4,111 us`.
+  - **Root cause found in `SWEET TR:`**: `g <= 0.5 ms` after GD submit was **`31/37` (84%) in `b99`**, **`34/40` in `b92`**, **`35/36` in `b88`**!
+    `spes_gpu_census()` (`xnu/patches/0165`, default `1`) walked **`26.5M–36.6M` words/5 s** in GD (`88K–122K` words/frame, **2.0M–2.4M/5 s** on Home Screen) via `spes_gpu_word()` -> `spes_gpu_leaf()` **while holding `gGPULock`**, stalling `presenter()` and `backboardd` `didSchedule` for ~4 ms/frame.
+- **`b100-gd-nocensus`** (**`all74.img`**, `spesgpucensus=0`, exact same `b99` root — 1-variable test, `shots-all74-b100-gd-nocensus.png` crisp + wave trail):
+  - `SPES GPU: census:` lines: **`0`**.
+  - `g <= 0.5 ms` after GD submit: **`31/37 → 3/42` (7%)**!
+  - `s_bb → g`: **`p50 12.4 ms → 6.5 ms`** (`p90 16.8 → 8.0 ms`, `max 17.2 → 11.8 ms`).
+  - `backboardd` `scheduled`: **`3,962–4,111 us → 475–1,448 us`**; `ctc`: **`19.9–23.8 ms → 7.0–8.4 ms`**.
+  - `drawn while shown`: `36–122 → 11–28`; `polls busy`: `127–364 → 21–67`; peak `245 f/5 s` (`205` `1v`).
+- **`b101-gd-nobar`** (**best verified GD state**; `all74.img`, `frontend/0012` updated to skip `nmb_render_encoder_new()` completely for `17×629`/`5×81`/`7×83`, lazily defer post-bar `1125×2436 ld1 st1` `ENC 7`, remove temp `SPES_LOG_CB`; `m2v/0001..0012`, safe `compositor` policy, `shots-all74-b101-gd-nobar.png` crisp + wave trail):
+  - **`SWEET TR:` hit 33/33 consecutive locked 60.0 fps flips**: `GD sub dt` `p50=16.7, mean=16.7 ms`; `BB sub dt` `p50=16.9, mean=16.7 ms`; `Flip dt` **`min=15.8, p50=16.5, p90=17.6, max=17.7, mean=16.7 ms`**.
+  - `g <= 0.5 ms` after GD submit: **`0/33`**.
+  - `s_bb → g`: **`p50 4.0 ms`** (`min=3.7, p90=5.3, max=6.0, mean=4.2 ms` — **3.1× faster than `b99`**!).
+  - `metal.log`: `ctc` mean **`15,480 → 7,654 us` (2.02× faster!)**; steady state alternates **`rp1 dr3 kpx2676`** (`4.4–5.3 ms`) and **`rp2 dr4 kpx5352`** (`4.4–5.9 ms`), `age = 2.1–3.3 ms`, `scheduled = 0.49–1.03 ms`; `3,000/3,000` fills hidden, `1,500/1,500` `LOAD`s skipped (100.0%).
+  - GPU counters vs `b100`: `3d-px` **`3,365 → 1,989 M` (-41%)**, `rb-busy` **`2,887 → 2,174 M` (-25%, 40.5% GPU)**, `sp-stall-rb` **`1,026 → 92.1 M` (11.1× lower!)**, `CBs` **`2,865 → 1,880` (-34%)**, `GPU worked` **`6.44 → 5.22–5.50 ms` (-18%)**, `buffers made` **`445–980 → 143–185 us`**.
+  - Peak 5 s window: **`249 f/5 s` (`212` `1v`, `24` `2v`, `11` `3v`, `2` `4v`)**. Remaining dips occur when `GD` (`5.3 ms`) + `BB` (`4.0 ms`) = `9.3 ms` overlap inside `BB`'s ~`8.3 ms` pre-vsync window; `uche-mem-latency` averages 505 cycles (`tp-l1-miss = 144.5 M`, `rb-stall-cwrite = 269.8 M`) sampling GD's linear 90°-rotated `2436×1125` IOSurface (`bpr 9984`).
+- **`b102-home-loaddc`** (`all74.img`, pure Home/Library, `m2v/0012` + `frontend/0012`, `shots-all74-b102-home-loaddc.png` crisp):
+  - `143–152 f/5 s`, `rb=18.3–19.2 M (16.4–17.3 ms)`, `sp=17.2–18.1 M` (94.4% of `rb-busy`), `rb-stall-ccu = 1.2%`, `fs-alu = 79.1–85.0 M/frame` (`fs-alu16 = 6.5%`), **`4.60–4.69 ops/sp-cycle`**.
+  - `fills held 3,628 hidden 2,320 loadskip 510`. `rp1 dr5 = 7.0 ms` (locked 60 fps), `rp5 dr65 = 14.3 ms`, `rp12 dr116 = 20.0–23.4 ms` (`SWEET TR:` `s_bb → g` `p50=19.5 ms`, `Flip dt` `p50=27.8 ms`).
+  - Home/Library swipe frames draw `8.97 M` `3d-px` + `3.53 M` `2d-px` = **`4.56` full screens/frame**; ALU-bound at ~9.1 ops/px.
+- **`b103-home-fp16`** (experimental `MetalHalfArithmetic`/`MetalHalfFma`/`MetalHalfConversion`/`MetalHalfQuantize`/`MetalMinMax` for Turnip `25.0.7` in `driver_facts.rs`; **reverted**):
+  - Crisp screenshot; `fs-alu` dropped **`85.0 → 66.8 M` (-21.4%)**, `fs-alu16` jumped **`6.5% → 66.6%`**, **but** `NoContraction` + `Fma(x,y,-0.0)` + `FConvert` dropped A610 ALU efficiency **`4.69 → 3.28 ops/sp-cycle` (-30%)** (`rb=20.1–21.8 M`, `121–137 f/5 s`, `rp5` `15.0–15.4 ms`).
+- **`b104-home-no-round`** (experimental `skip-half-round` returning `Ok(x)` in `narrow.rs`; **reverted**):
+  - Crisp screenshot; `rb=18.5–19.7 M`, `alu=81.1–86.0 M`, `4.61–4.70 ops/sp-cycle`, `123–135 f/5 s` (no gain; `ir3` already folds intermediate conversions in `b102`).
+- **`b105-home-unsafe`** (`NEGRONIMETAL_POLICY=unsafe`; `spesauto` swipe opened App Switcher on tiles 5–8):
+  - App Switcher (`rp1 dr8 kpx2676`): **`208–209 f/5 s` (`41.8 fps`, `118` `1v`, `91` `2v`, `0` `3v`)**, `rb=26.8 M (24.0 ms/frame)`, `alu=37.2 M`, `ops/sp=1.40`.
+- **`b106-gd-unsafe`** (`NEGRONIMETAL_POLICY=unsafe` + `m2v/0013` on GD; **not kept**):
+  - `fills held` stayed at `359` (`29` loadskip) instead of `5,632` (`2,658` loadskip) — full-screen `PBGRAXm_A2Xhf` ran unhidden, raising `sp-stall-rb` **`92.1 → 951.3 M` (10.3×)**, `3d-px` **`2,049 → 3,130 M`**, `GPU worked` **`5.3 → 6.5 ms`**, `s_bb → g` **`4.0 → 6.6 ms`**, dropping `pace` **`249 → 197–229 f/5 s`**. Directly confirmed the `~2.6 ms/frame` win of `frontend/0012` + `m2v/0012`!
+- **`b107-restore-b101`** (restored clean `b101` root: `all74.img` + `m2v/0001..0012` + `frontend/0001..0012`, `NegroniMetal` SHA256 `2861381b...`, safe `compositor`, `SPES_FAST_BAR=1`, `GeometryJump` `FD_MESA_DEBUG=gmem`; written, flushed, and read back).
+- **Next steps to hit 300/300 in GD and 60 fps on Home/Library**:
+  - GD: eliminate the alternating `rp2 dr4 kpx5352` (`ENC 7` materializing on odd frames) and reduce the linear 90°-rotated `2436×1125` (`bpr 9984`) read/write cost (`rb-stall-cwrite 270 M`, `uche-mem-latency 505 cy`) — e.g., UBWC/tiled drawable or avoiding 90° linear sampling.
+  - Home/Library: `rp5` (`14.3 ms`) is already `< 16.67 ms`; `rp12` (`20–23 ms`, `4.56` full screens/frame) is GPU-bound in `TcmaA2LlnXhf` (`482 Mpx`), `TimgBvcmA2Xhfn_Isrc` (`200 Mpx`), and `2d-px` (`3.53 M/frame`). Also consider defaulting `spesgpucensus` to `0` in a future kernel patch (`0199`).
+
+# Previous handoff, 2027-01-01 (16:45)
+
+Phone: root **b92-gd-0198** (rollback: `tools/spes-root-sync.py rollback research/spes-b92-gd-0198 --write`), in OrangeFox
+recovery (`ro.product.device` == `spes`), running **`shim/out/spes-ios-graphics-all73.img`** (kernel `0198` `surface-shared-push-seed`,
+SHA256 `54e566c5f4c616f0c1ec64e211be98a1516a9af6d3e300ca457aabf50fa80d16`, `spesubwc=1`, `spesauto=140`).
+Focus: **constant 60 fps Home Screen AND Geometry Dash 60 fps** in **hands-free** loops; visual fixes parked, volume slider dropped.
+Full resolution only (`1125x2436`). Target 16.67 ms a frame.
+
+Observed (2027-01-01 speed runs `b88`–`b92`, logs in `research/loop/` and peeks in `research/loop/peek/`):
+- **`b88-gd-gmem`** (`all72.img` `0197`, `FD_MESA_DEBUG=gmem`, `shots-all72-b88-gd-gmem.png` crisp + wave trail):
+  - Geometry Dash jumped from `all69` (`30.0 fps`, `7.7 ms`, `3.82 ms/sub` flush, `591` waits) to **`5.84–6.10 ms` GPU/sub**, **`193–231 f / 5 s` (`38.6–46.2 fps`, up to `173` `1v`)**, `0` waits.
+  - Bottleneck exposed: `out of the cache: surfaces 277–295 new` (`3,049–3,247 MB / 5 s` = exact `11,008 KB` per GD `2436×1125` surface, **`2,537–3,012 us/sub` holding `gGPULock`**).
+- **`b89-gd-sysmem`** (`all72.img` `0197`, `FD_MESA_DEBUG=sysmem`, `shots-all72-b89-gd-sysmem.png` crisp):
+  - **42% slower GPU**: `8.25–9.33 ms/sub`, `154–185 f / 5 s` (`30.8–37.0 fps`, `37–107` `1v`); `rb-busy 4,232 vs 2,480 M`, `rb-stall-ccu 1,868 vs 285 M`, `sp-stall-rb 3,335 vs 571 M`. Confirmed `FD_MESA_DEBUG=gmem` is decisively faster for GD.
+- **`b90-home-work`** & **`b91-home-shadows`** (`all72.img` `0197`, pure Home Screen/Library/Switcher with `SPES_METAL_WORK=1` and `SPES_METAL_SHADOWS`):
+  - `SPES_WALL` & `SPES_SMALL_CUBE` both healthy: `wallpaper kept: used 942, broken off 15, made 9; small colour tables 915, not 0`.
+  - Home Screen `rp` breakdown (`metal.log`, `t=117–180 s`):
+    - `rp 5` (`dr=65`, `kpx=5,860`): `ctc = 14.1–14.8 ms` (`K1568` hit 60 fps with `age=10.4 ms`; `K1566`/`K1567` dropped to 30 fps with `age=22.7–23.2 ms`).
+    - `rp 12` (`dr=115`, `kpx=8,778`): `ctc = 15.6–18.8 ms`.
+    - `rp 17` (`dr=123`, `kpx=11,494`): `ctc = 19.2–22.3 ms`.
+  - **`b91` `shadows.txt`**: **29/29** large shadowed textures are `[1125, 2436, 1] VK_FORMAT_B8G8R8A8_UNORM rows 4512 apart` (SpringBoard snapshots explicitly request `4512`; `SWEET_SURFACE_ROW_ALIGN` is already `256` -> `4608`). Drives exact multiples of `11,362,304 B` in `device_memory_allocated` (`34–91 MB / 5 s`) and `1125×2436` multiples in `shadow_texels_copied_back` (`6.4–17.3 M px / 5 s`).
+  - Verified `hostinv` does NOT run `dc civac` on Darwin (`tu_knl.cc` `#ifdef __APPLE__` calls `kMsmGemCpuPrep`, which checks `gpuWait(redwood_gpu_last(), 0)`).
+  - Verified `DontCare` warning in `degradation.rs` reports device-wide `DontCare::of(self)`, while `render_target.rs` already uses `DONT_CARE` for `color.memoryless`.
+- **`b92-gd-0198`** (`all73.img` **`kernel 0198`**, commit `477dfa6`, CI `53164679902`, `shots-all73-b92-gd-0198.png` crisp + wave trail):
+  - **137× faster cache upkeep**: `surfaces 295 new -> 0 new`, `3,247 MB -> 0 KB`, **`2,591–3,012 us/sub -> 19–22 us/sub`**!
+  - `buffers: 25 made` dropped `4,541–5,283 us -> 552–1,309 us` (no longer contending on `gGPULock`).
+  - **`GeometryJump` (`pid 314`) itself now submits at exact 60.0 Hz**: `min=14.2, p50=16.7, p90=18.4, max=19.0, mean=16.7 ms` (`300–301` binning passes/5 s)!
+  - **Remaining limiter**: `backboardd` dropped to `42.3 Hz` (`167–222 f / 5 s`, `93–168` `1v`, `16–59` `3v` — alternating `1-3-1-3` beat on `BB`!). Delta across windows shows `backboardd` doing **`7.56 M` `3d-px`/frame (2.76× screen!), `2.86` `sysmem` passes, `6.75 M` `rb-busy` cycles (`6.05 ms` GPU), and `3.64 M` `sp-stall-rb` cycles** just to composite GD (`fs-alu16` identical: `4,113–4,127 M`).
+- **Next**: inspecting **`b93-gd-work`** (`SPES_METAL_DRAWS=/var/db/negronimetal/gd-draws.txt`) to see what extra passes/draws `backboardd` runs on top of GD, and then cutting both GD composite overhead and Home Screen `rp 5/12/17` CPU+GPU time below 16.67 ms.
+
+# Previous handoff, 2027-01-01 (15:51)
 
 Phone: root **b87-nv12-2x2** (rollback: `tools/spes-root-sync.py rollback research/spes-b87-nv12-2x2 --write`), in OrangeFox
 recovery (`ro.product.device` == `spes`), running **`shim/out/spes-ios-graphics-all72.img`** (kernel `0197` `trust-surface-seed`, `spesubwc=1`, `spesauto=140`).
