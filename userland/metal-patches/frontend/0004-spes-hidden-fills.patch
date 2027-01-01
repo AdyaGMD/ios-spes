@@ -1,5 +1,5 @@
 spes: opaque fills that a later opaque rectangle hides are not drawn; SPES_METAL_DRAWS=FILE names every pass's draws; the unattended test's pictures of the compressed screen.
-
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
 --- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
 +++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
 @@ -17,6 +17,10 @@
@@ -13,7 +13,24 @@ spes: opaque fills that a later opaque rectangle hides are not drawn; SPES_METAL
  #include <sys/mman.h>
  #include <CommonCrypto/CommonDigest.h>
  #include <dlfcn.h>
-@@ -505,6 +509,8 @@
+@@ -331,8 +335,15 @@
+  }
+ }
+ static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface) {
++ // spes: the size by which the kernel marks a surface the GPU and the display pipe keep compressed (xnu/patches/0190, 0191).
++ // metal2vulkan is told by a row length no surface has (m2v/0004); the texture still reports the surface's own.
++ const bool packed=surface && d.width==1125 && d.height==2436 && row==4608 && buffer.surfaceOwner && IOSurfaceGetAllocSize(buffer.surfaceOwner)==12320768;
+  NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
+- NmbTexture *handle=nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,row,surface);
++ NmbTexture *handle=nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,packed?5056:row,surface);
++ if(surface && d.width==1125 && d.height==2436) {   // spes: is the kernel's mark of a compressed screen (0190) seen here?
++  static std::atomic<unsigned> told{0};
++  if(told++<12)NBLOG(@"native-metal: screen-sized surface rows %lu%s usage %lu: %s",(unsigned long)row,packed?" compressed":"",(unsigned long)d.usage,handle?"made":"refused");
++ }
+  if(!handle){NBLOG(@"native-metal: texture over buffer refused: %@",lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+  texture.buffer=buffer;texture.offset=offset;texture.rowBytes=row;return texture;
+@@ -505,6 +516,8 @@
  @end
  @interface NBRenderPipeline : NBObject
  @property(nonatomic) NmbRenderPipeline *handle;
@@ -22,7 +39,7 @@ spes: opaque fills that a later opaque rectangle hides are not drawn; SPES_METAL
  @end
  @implementation NBRenderPipeline
  - (void)dealloc {nmb_render_pipeline_release(_handle);}
-@@ -603,7 +609,17 @@
+@@ -603,7 +616,17 @@
  - (void)refuse:(NSString *)what;
  - (void)wroteTexture:(id)texture;
  @end
@@ -41,7 +58,7 @@ spes: opaque fills that a later opaque rectangle hides are not drawn; SPES_METAL
  @property(nonatomic) NmbEncoder *handle;
  @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
  @end
-@@ -639,7 +655,24 @@
+@@ -639,7 +662,24 @@
   if(!ok)[_commandBuffer refuse:[NSString stringWithFormat:@"%s: %@",what,lastError()]];
   return ok;
  }
@@ -66,7 +83,7 @@ spes: opaque fills that a later opaque rectangle hides are not drawn; SPES_METAL
   NmbEncoder *handle=_handle;_handle=nullptr;
   if(!handle){[_commandBuffer refuse:@"endEncoding twice"];return;}
   [self check:nmb_encoder_end(handle) what:"endEncoding"];
-@@ -737,9 +770,29 @@
+@@ -737,9 +777,29 @@
  - (void)memoryBarrierWithScope:(MTLBarrierScope)s {(void)s;}
  @end
  
@@ -96,7 +113,7 @@ spes: opaque fills that a later opaque rectangle hides are not drawn; SPES_METAL
  @end
  @implementation NBRenderEncoder
  // NegroniMetal (Chlorophyll docs/FIXES.md "Black or grey wallpaper", MIT): one refused draw failed the whole command buffer, so the rest of
-@@ -747,50 +800,172 @@
+@@ -747,50 +807,172 @@
  // on. The runtime records nothing for a refused draw and keeps the previous state for a refused pipeline (metal2vulkan-runtime render.rs),
  // so the draws after a refused pipeline are skipped too, until a pipeline is accepted.
  - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
@@ -147,7 +164,7 @@ spes: opaque fills that a later opaque rectangle hides are not drawn; SPES_METAL
 + }
 + if(missing[0]-1!=3-(missing[1]-1))return false;
 + box[0]=x0;box[1]=y0;box[2]=x1;box[3]=y1;return true;
- }
++}
 +- (bool)spesIssue:(const SpesDraw &)d {
 + [self spesDraw:(unsigned)d.count];
 + return d.indices?nmb_render_draw_indexed(self.handle,d.type,(uint32_t)d.count,d.indexType,d.indices.handle,d.indexOffset,1,(int32_t)d.baseVertex,0):
@@ -191,7 +208,7 @@ spes: opaque fills that a later opaque rectangle hides are not drawn; SPES_METAL
 +  fprintf(spesDrawsFile(),"%s\n",line.c_str());
 + }
 + fflush(spesDrawsFile());
-+}
+ }
  - (bool)drawAllowed {
   if(_skipDraws)noteSkipped(@"draw after a refused render pipeline",true);
   return !_skipDraws;
@@ -279,7 +296,7 @@ spes: opaque fills that a later opaque rectangle hides are not drawn; SPES_METAL
   NSNumber *cull=objc_getAssociatedObject(self,"cull"),*winding=objc_getAssociatedObject(self,"winding"),*fill=objc_getAssociatedObject(self,"fill");
   [self check:nmb_render_set_raster(self.handle,cull.unsignedLongLongValue,winding.unsignedLongLongValue,fill.unsignedLongLongValue) what:"raster state"];
  }
-@@ -798,10 +973,12 @@
+@@ -798,10 +980,12 @@
  - (void)setFrontFacingWinding:(MTLWinding)w {objc_setAssociatedObject(self,"winding",@(w),OBJC_ASSOCIATION_RETAIN);[self raster];}
  - (void)setTriangleFillMode:(MTLTriangleFillMode)f {objc_setAssociatedObject(self,"fill",@(f),OBJC_ASSOCIATION_RETAIN);[self raster];}
  - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
@@ -292,7 +309,7 @@ spes: opaque fills that a later opaque rectangle hides are not drawn; SPES_METAL
   [self check:nmb_render_set_visibility_mode(self.handle,mode,offset) what:"setVisibilityResultMode"];
  }
  - (void)setFragmentTexture:(id<MTLTexture>)t atTextureIndex:(NSUInteger)ti samplerState:(id<MTLSamplerState>)s atSamplerIndex:(NSUInteger)si {
-@@ -825,6 +1002,8 @@
+@@ -825,6 +1009,8 @@
  - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
   gDraws++;self.commandBuffer->encodedWork.draws++;
   if(![self drawAllowed])return;
@@ -301,7 +318,7 @@ spes: opaque fills that a later opaque rectangle hides are not drawn; SPES_METAL
   if(!nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b))noteSkipped([@"drawPrimitives: " stringByAppendingString:lastError()],true);
  }
  - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i {
-@@ -839,6 +1018,8 @@
+@@ -839,6 +1025,8 @@
   if(![(id)b isKindOfClass:[NBBuffer class]]){noteSkipped(b?@"drawIndexedPrimitives: foreign index buffer":@"drawIndexedPrimitives: nil index buffer",true);return;}
   [self.commandBuffer.resourceOwners addObject:b];
   if(![self drawAllowed])return;
@@ -310,7 +327,7 @@ spes: opaque fills that a later opaque rectangle hides are not drawn; SPES_METAL
   if(!nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi))
    noteSkipped([@"drawIndexedPrimitives: " stringByAppendingString:lastError()],true);
  }
-@@ -1022,8 +1203,49 @@
+@@ -1022,8 +1210,49 @@
  - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
   gBlits++;encodedWork.blits++;
   return [self encoder:[NBBlitEncoder new] handle:self.committed?nullptr:nmb_blit_encoder_new(_handle) what:@"blitCommandEncoder"];
@@ -360,7 +377,7 @@ spes: opaque fills that a later opaque rectangle hides are not drawn; SPES_METAL
   NmbRenderPassDescriptor pass={};
   {
    id<MTLTexture> first=d.colorAttachments[0].texture;
-@@ -1063,7 +1285,17 @@
+@@ -1063,7 +1292,17 @@
    [_resourceOwners addObject:d.visibilityResultBuffer];
    pass.visibility=[(NBBuffer *)d.visibilityResultBuffer handle];
   }
@@ -379,7 +396,7 @@ spes: opaque fills that a later opaque rectangle hides are not drawn; SPES_METAL
  }
  - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
  - (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
-@@ -1793,7 +2025,28 @@
+@@ -1793,7 +2032,28 @@
   NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);delete p;gTimePipeline.add(pipelineBegan);
   journalRenderPipeline(d,pipelineBegan,handle?nullptr:nmb_last_error(),gJournalPath.empty()?std::string():NBCost::now().since(costBegan));
   if(!handle)return failWith<id<MTLRenderPipelineState>>(error,@"render pipeline",nil);

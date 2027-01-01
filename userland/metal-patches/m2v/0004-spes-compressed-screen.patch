@@ -1,0 +1,62 @@
+spes: an image over a surface with the kernel's compressed mark is asked of Turnip with the alias flag; SPES_METAL_SHADOWS=FILE.
+
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1998,6 +1998,7 @@
+                 Err(why) => why,
+             }
+         };
++        spes_shadowed(&plan, texels.layout.row_pitch, &why);
+         let plan = self.with_undeclared_usage(plan, layout, usage, false, &facts)?;
+         if !plan
+             .usage
+@@ -2690,14 +2691,22 @@
+     fn host_linear_image(
+         &self,
+         plan: &ImagePlan,
++        row_pitch: u64,
+     ) -> Result<Result<LinearMade, LinearRefusal>, Error> {
+         let raw_device = self.shared().vk();
+         let view_formats = plan.ash_view_formats();
+         let mut list = vk::ImageFormatListCreateInfo::default();
+         let mut external = vk::ExternalMemoryImageCreateInfo::default()
+             .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
++        // spes: the kernel's mark of a surface the display reads compressed (xnu/patches/0190). The
++        // flag, which nothing else here sets, tells Turnip (userland/turnip-patches/0005).
++        let flags = vk::ImageCreateFlags::from(plan.flags);
++        let marked = row_pitch == 5056 && plan.extent == [1125, 2436, 1];
++        let flags = if marked { flags | vk::ImageCreateFlags::ALIAS } else { flags };
++        spes_shadowed(plan, row_pitch, if marked { "marked compressed" } else { "not marked" });
+         let info = plan
+             .create_info(self.shared().sharing(), &view_formats, &mut list)
++            .flags(flags)
+             .tiling(vk::ImageTiling::LINEAR)
+             .initial_layout(vk::ImageLayout::UNDEFINED)
+             .push_next(&mut external);
+@@ -2766,7 +2775,7 @@
+                     features,
+                 }))
+             }
+-            None => self.host_linear_image(plan)?,
++            None => self.host_linear_image(plan, layout.row_pitch)?,
+         };
+         let linear = match made {
+             Ok(made) if lies(&made.report) => return Ok(Ok(made)),
+@@ -5808,4 +5817,17 @@
+     /// A two-plane extended-range texture's color words, its image's texels 8 bytes each
+     /// (`two_planes.rs`).
+     planes: bool,
++}
++
++/// spes: SPES_METAL_SHADOWS=FILE: why a large texture over memory is a copy of it.
++fn spes_shadowed(plan: &ImagePlan, row_pitch: u64, why: &str) {
++    use std::io::Write;
++    if u64::from(plan.extent[0]) * u64::from(plan.extent[1]) < 1 << 20 {
++        return;
++    }
++    if let Some(path) = std::env::var_os("SPES_METAL_SHADOWS") {
++        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
++            let _ = writeln!(file, "{:?} {:?} rows {row_pitch} apart: {why}", plan.extent, plan.format);
++        }
++    }
+ }

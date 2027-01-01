@@ -1,0 +1,66 @@
+spes: a surface's planes report their bytes per row (video decoding; found by NamiOS), and a compressed screen buffer is marked by its size
+
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index fce75cf..f1bbeb6 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -825,6 +825,12 @@ sweet_surface_fill_result(SweetSurface *s, SweetSurfaceRef *ref, uint8_t *out)
+ 		put32(p, 0x04, pl->height);
+ 		put32(p, 0x08, pl->bytesPerRow);
+ 		put32(p, 0x0c, pl->offset);
++		/*
++		 * 0191: the framework reads a plane's bytes per row here (IOSurfaceClientGetBytesPerRowOfPlane: client + 0xe0,
++		 * this result being at + 0x68). Without it every plane had rows of 0 bytes: the H.264 decoder crashed
++		 * mediaserverd. Found by NamiOS (its 0927).
++		 */
++		put32(p, 0x10, pl->bytesPerRow);
+ 		put32(p, 0x14, pl->size);
+ 		memcpy(p + 0x18, &pl->bytesPerElement, 2);
+ 		p[0x1a] = pl->elementWidth;
+@@ -948,6 +954,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		IOMemoryDescriptor *scan = NULL;
+ 		if (slot >= 0) {
+ 			static int ubwc = -1;
++			const uint32_t plainSize = s->allocSize;
+ 			char maker[32] = "";
+ 			if (ubwc < 0) {
+ 				ubwc = 0;
+@@ -956,15 +963,15 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 			proc_selfname(maker, sizeof(maker));
+ 			if (ubwc && s->width == SPES_UBWC_WIDTH && s->height == SPES_UBWC_HEIGHT && strcmp(maker, "backboardd") == 0) {
+ 				s->ubwc = true;
+-				s->bytesPerRow = SPES_UBWC_TAG_PITCH;
+-				s->allocSize = (uint32_t)round_page(SPES_UBWC_TAG_PITCH * SPES_UBWC_HEIGHT);
++				s->allocSize = SPES_UBWC_TAG_SIZE;      /* 0191: the mark; CoreAnimation draws nothing with the GPU into other rows than it asked for */
+ 			}
+ 			uint64_t pa = SWEET_SCANOUT_BASE + (uint64_t)slot * SWEET_SCANOUT_SLOT;
+ 			scan = IOMemoryDescriptor::withPhysicalAddress(pa, s->allocSize, kIODirectionInOut);
+ 			if (scan == NULL) {
+ 				sweet_scanout_slot_give(slot);
+ 				slot = -1;
+-				s->ubwc = false;        /* (its rows stay long: harmless) */
++				s->ubwc = false;
++				s->allocSize = plainSize;
+ 			} else {
+ 				s->memory = scan;
+ 				s->mapCache = kIOMapWriteCombineCache;
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 1ff31f3..9f3c8ca 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -86,12 +86,12 @@ mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
+ /*
+  * 0190 (boot-arg spesubwc=1): CoreAnimation's screen buffers in the GPU's compressed form, which the display pipe reads
+  * itself. Blending into them costs a third of what it does in plain memory (vkbench on spes). Mesa's layout (fdl6_layout,
+- * 1125x2436, 4 bytes): the flags first, 128 bytes a row of 4 lines, then the pixels. The row pitch such a surface reports is
+- * one no plain surface of that size has: by it Turnip knows (userland/turnip-patches/0005).
++ * 1125x2436, 4 bytes): the flags first, 128 bytes a row of 4 lines, then the pixels. The size such a surface reports is
++ * one no plain surface of that extent has: by it the Metal front end knows (userland/metal-patches/frontend/0004).
+  */
+ #define SPES_UBWC_WIDTH         1125
+ #define SPES_UBWC_HEIGHT        2436
+-#define SPES_UBWC_TAG_PITCH     5056
++#define SPES_UBWC_TAG_SIZE      12320768        /* (a multiple of 16 KiB) tells the GPU driver, which checks for it (0191) */
+ #define SPES_UBWC_PITCH         4608
+ #define SPES_UBWC_FLAG_PITCH    128
+ #define SPES_UBWC_PIXELS        81920
