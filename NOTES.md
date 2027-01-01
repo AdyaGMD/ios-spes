@@ -27,13 +27,23 @@ Observed (2027-01-01 speed runs `b71`–`b74`, logs in `research/loop/` and `res
   - Home Screen regression in `b74` (`35.6–37.0 ms/frame`, `mean ctc = 34.6 ms`): **`wallpaper cannot be kept` -> `gWall.state = 3`** permanently
     disabled the wallpaper cache (`used 0, made 1, state 3`), doubling `3d-px` (1.3B -> 2.6B) and `blended` (1.5B -> 5.5B).
   - Both `17,720 blits` (`35.6 ms`) and `692 blits` (`37.0 ms`) in `b74` took the same GPU time: the tiny non-clear `CP_BLIT` burst is NOT the main Home Screen cost.
+- **`b75-tiled-wall-nv12`** (`m2v/0007` 8-bit NV12 fast path, `frontend/0010` wallpaper cache retry, `TU_DEBUG=noconform,noubwc,sysmem` **without** `TU_SPES_LINEAR=1`, `all71.img`):
+  - **`shots-all71-b75.png`**: **BOTH `AVPlayer` AND `WKWebView` `<video>` rendered crisp RGB color bars simultaneously**!
+  - `spesvideo.txt`: **`AVPlayer` ran 17 s with 0 errors and looped cleanly** (`11.38 -> 0.04`). **`WKWebView` `640x360` decoded 402 frames** (`284 dropped`, 0 errors).
+  - `frontend/0010` worked: after 8 transient retries (`wallpaper cannot be kept (N), will retry`), wallpaper kept **`used 848, broken off 220, made 3, state 2`**.
+  - Home Screen GPU time dropped back from `35.6–37.0 ms` (`b74`) to **`16.4–18.7 ms/frame`** (`mean ctc = 19.77 ms` delta over `n=506..1612`, beating `b72`/`b73`'s `23.4–23.9 ms` overall!).
+  - `WebKit.GPU` first frame dropped to **`375 ms`** (vs `573 ms` in `b74`, `973 ms` in `b70`).
+  - **Simultaneous `AVPlayer` + `WKWebView` (`640x360` `420v`, `id 105..116`, `bpr 984`) bottleneck exposed**:
+    - `34 dispatches / 122,400 groups` (`100 / 198,450`) -> **`GPU = 31.8–36.0 ms/frame`**, `3d-px = 826–949 M`, `blended = 3.7–4.2 M`,
+      **`fs-alu = 14,995–16,138 M` (`18 ALU/px`), `fs-alu16 = 1,426–1,499 M`** (vs `b74` `0 dispatches`: `fs-alu = 445 M`, `fs-alu16 = 0 M`, `GPU = 1.48 ms`).
+    - Scaling `34 -> 100` dispatches (`1.62×` groups) only raised `fs-alu` `+7.6%` and `fs-alu16` `+5.1%`, matching `3d-px` (`+15%`) rather than dispatch count!
+    - Also `RedwoodGPU` spent **`6.3–9.9 ms/submission`** flushing **`13.6–24.6 MB`** of IOSurfaces `by time` (`519–715` flushes/5 s, `0 KB` host pages).
+  - Running `b76-drawlog` (`SPES_METAL_DRAWS` + `TU_SPES_DRAW_LOG`, env-only) next to identify the exact shader(s) burning `15B fs-alu` / `1.4B fs-alu16` during `WKWebView` playback and the remaining cost on Home Screen.
 - **`m2v/0006-spes-ycbcr-direct.patch`** regenerated cleanly on top of `m2v/0001..0005` (6 files, +116/-20, 279 lines).
 
 Guesses / next steps (untested):
-- `frontend/0010`: don't permanently brick `gWall.state = 3` on a single failed `spesWallMake`; retry instead (saves ~18 ms/frame on Home Screen).
-- `m2v/0007`: add an 8-bit NV12 fast path in `ycbcr_convert.rs` (4-byte aligned `unit == 1`: 18 -> 3–5 word loads/pixel).
-- **`b75`**: test **removing `TU_SPES_LINEAR=1`** (`TU_DEBUG=noconform,noubwc,sysmem` only, keeping `0007` `14/7/0` + `spesubwc=1`) to recover the 3× TP L1 cache / 75× CCU stall win seen in `b64` vs `b72`.
-- Kernel `0197` (if needed after `b75`): fix `RedwoodGPU.cpp` `by time` 9.6 ms/submission cache flush storm on `WebKit.GPU` / video surfaces.
+- **`b76-drawlog`**: inspect `mdraws.txt` / `tdraws.txt` for both `WKWebView` video (`32–36 ms`) and Home Screen (`17–18.5 ms`).
+- Kernel `0197`: fix `RedwoodGPU.cpp` `by time` 6.3–9.9 ms/submission cache flush storm on `WebKit.GPU` / video surfaces.
 - Note: `tools/spes-loop.py` line 55 calls `fastboot getvar product`; bypass it by calling `fastboot -s "$SER" boot IMAGE` directly.
 
 # Previous handoff, 2027-01-01 (13:06)
