@@ -1,0 +1,13 @@
+spes: reuse thread_local vertex buffer in spesKey to avoid per-draw malloc/free on pass 0
+
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -1111,7 +1111,7 @@
+   if(t.surface)return 0;
+   const void *at=(__bridge const void *)t;const uint32_t version=t.spesVersion;add(&at,sizeof at);add(&version,sizeof version);
+  }
+- std::vector<uint8_t> v;
++ static thread_local std::vector<uint8_t> v;
+  if(!spesFetch(d,_now.vertex[1],v))return 0;
+  const bool edges=strstr(name,"Isqr") || strstr(name,"Isup") || strstr(name,"Tcim") || strstr(name,"Tmua");
+  float x0=1e9f,y0=1e9f,x1=-1e9f,y1=-1e9f;

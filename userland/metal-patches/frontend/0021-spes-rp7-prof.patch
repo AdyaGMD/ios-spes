@@ -1,0 +1,119 @@
+spes: per-pass microsecond CPU timing profiler for NBCommandBuffer / NBRenderEncoder
+
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -624,11 +624,17 @@
+ @property(nonatomic) NmbQueue *handle;
+ @property(atomic,strong) dispatch_queue_t completionQueue;   // SPI: where command buffers' handlers run (nil: the runtime's thread)
+ @end
++struct SpesPassProf {
++ uint64_t w,h;int ld,st;uint32_t draws;
++ uint64_t gapUs,newUs,drawUs,endUs,encTotalUs;
++};
+ @interface NBCommandBuffer : NBObject {
+ @public
+  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
+  uint64_t createdUs;
+  bool spesAfterBar;
++ uint64_t spesLastEndUs,spesFlushUs,spesCommitCallUs;
++ std::vector<SpesPassProf> spesProf;
+ }
+ @property(nonatomic) NmbCommandBuffer *handle;
+ @property(nonatomic,strong) NBQueue *queue;
+@@ -969,6 +975,7 @@
+  NmbRenderPassDescriptor _pass;bool _again,_odd,_second,_spesDrew,_spesDrop,_spesLazy,_spesC1Cleared;   // what the pass was begun with; may be begun again; state not kept in _now; second attachment used; a draw was issued; dropped tiny bar blur pass; deferred post-bar pass; c1 cleared by TatcA2S1Xhf
+  MTLScissorRect _spesC1Clip;
+  uint64_t _spesW,_spesH;int _spesLoad0,_spesStore0;
++ uint64_t _spesEncStartUs,_spesNewUs,_spesDrawUs,_spesGapUs;uint32_t _spesEncDraws;
+  int _wall;                                   // 0: no, 1: the pass's first draws are looked at
+  bool _wallHolding;
+  @private
+@@ -1312,10 +1319,22 @@
+ }
+ - (void)endEncoding {
+  if(_spesDrop || _spesLazy)return;
++ const uint64_t t0=nowUs();
+  [self spesWallBreak];[self spesWallLearn];[self spesFlush];
+  if(!_second && self.handle && spesWallOn()){nmb_render_color_unused(self.handle,1);if(_again)gSpesC1Unused++;}
+  else if(_spesC1Cleared && self.handle && spesWallOn()){nmb_render_color_unused(self.handle,0x101);gSpesC1Skip++;}
+  [super endEncoding];
++ const uint64_t t1=nowUs();
++ if(NBCommandBuffer *cb=self.commandBuffer) {
++  if(cb->spesProf.size()<16) {
++   SpesPassProf p={};
++   p.w=_spesW;p.h=_spesH;p.ld=_spesLoad0;p.st=_spesStore0;p.draws=_spesEncDraws;
++   p.gapUs=_spesGapUs;p.newUs=_spesNewUs;p.drawUs=_spesDrawUs;p.endUs=t1-t0;
++   p.encTotalUs=_spesEncStartUs?t1-_spesEncStartUs:0;
++   cb->spesProf.push_back(p);
++  }
++  cb->spesLastEndUs=t1;
++ }
+ }
+ // NegroniMetal (Chlorophyll docs/FIXES.md "Black or grey wallpaper", MIT): one refused draw failed the whole command buffer, so the rest of
+ // the frame was never drawn. A refused (or nil) render pipeline and a refused draw are now skipped and logged once; the command buffer goes
+@@ -1608,7 +1627,9 @@
+  [self spesNoteSecond:_pipeline scissor:_scissor scissorSet:_scissorSet];
+  [self spesMatrix];[self spesDraw:(unsigned)n];
+  _spesDrew=true;
++ const uint64_t _pd0=nowUs();
+  if(!nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b))noteSkipped([@"drawPrimitives: " stringByAppendingString:lastError()],true);
++ _spesDrawUs+=nowUs()-_pd0;_spesEncDraws++;
+ }
+ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i {
+  [self drawPrimitives:t vertexStart:s vertexCount:n instanceCount:i baseInstance:0];
+@@ -1632,8 +1653,10 @@
+  [self spesNoteSecond:_pipeline scissor:_scissor scissorSet:_scissorSet];
+  [self spesMatrix];[self spesDraw:(unsigned)n];
+  _spesDrew=true;
++ const uint64_t _pd0=nowUs();
+  if(!nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi))
+   noteSkipped([@"drawIndexedPrimitives: " stringByAppendingString:lastError()],true);
++ _spesDrawUs+=nowUs()-_pd0;_spesEncDraws++;
+ }
+ - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
+                 instanceCount:(NSUInteger)i {
+@@ -1921,7 +1944,12 @@
+  spes->_spesLoad0=c0?(int)d.colorAttachments[0].loadAction:-1;spes->_spesStore0=c0?(int)d.colorAttachments[0].storeAction:-1;
+  if(deferPostBar){spes->_spesLazy=true;spes->_again=true;spes.commandBuffer=self;return (id<MTLRenderCommandEncoder>)spes;}
+  if(spesWallOn() && c0 && d.colorAttachments[1].texture && c0.width==1125 && c0.height==2436 && c0.pixelFormat==MTLPixelFormatBGRA8Unorm && [(NBTexture *)c0 surface])[spes spesWallOpen];
+- return [self encoder:spes handle:self.committed?nullptr:nmb_render_encoder_new(_handle,&pass) what:@"renderCommandEncoder"];
++ const uint64_t _pe0=nowUs();
++ spes->_spesGapUs=_pe0-(spesLastEndUs?spesLastEndUs:createdUs);
++ NmbEncoder *_eh=self.committed?nullptr:nmb_render_encoder_new(_handle,&pass);
++ const uint64_t _pe1=nowUs();
++ spes->_spesEncStartUs=_pe0;spes->_spesNewUs=_pe1-_pe0;
++ return [self encoder:spes handle:_eh what:@"renderCommandEncoder"];
+ }
+ - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
+ - (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
+@@ -2010,11 +2038,30 @@
+  dispatch_group_enter(_schedulingHandlers);
+  @synchronized(gInFlight){[gInFlight addObject:self];}
+  if(!self.encodeFailure) {
++  const uint64_t _pf0=nowUs();
+   flushSurfaces(_surfaces);
++  const uint64_t _pf1=nowUs();
++  spesFlushUs=_pf1-_pf0;
+   // Completion owns this reference; the runtime orders the non-owning scheduled callback before it.
+   void *context=(__bridge_retained void *)self;
+   if(nmb_command_buffer_on_completed(_handle,completed,context) &&
+      nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle)) {
++   const uint64_t _pc1=nowUs();
++   spesCommitCallUs=_pc1-_pf1;
++   static std::atomic<uint64_t> sProfRp7{0},sProfRp1{0};
++   const size_t np=spesProf.size();
++   bool dump=false;
++   if(np>=4 && np<=9 && (sProfRp7.fetch_add(1)%120)==119)dump=true;
++   else if(np==1 && (sProfRp1.fetch_add(1)%240)==239)dump=true;
++   if(dump) {
++    const uint64_t tail=spesLastEndUs?self.committedUs-spesLastEndUs:0;
++    NBLOG(@"native-metal: PROF rp%zu age=%llu tail=%llu flush=%llu commit=%llu",np,(unsigned long long)(self.committedUs-createdUs),(unsigned long long)tail,(unsigned long long)spesFlushUs,(unsigned long long)spesCommitCallUs);
++    for(size_t i=0;i<np;i++) {
++     const SpesPassProf &p=spesProf[i];
++     const int64_t other=(int64_t)p.encTotalUs-(int64_t)p.newUs-(int64_t)p.drawUs-(int64_t)p.endUs;
++     NBLOG(@"native-metal: PROF  [%zu] %llux%llu ld%d st%d dr%u gap=%llu new=%llu drw=%llu oth=%lld end=%llu",i,(unsigned long long)p.w,(unsigned long long)p.h,p.ld,p.st,p.draws,(unsigned long long)p.gapUs,(unsigned long long)p.newUs,(unsigned long long)p.drawUs,(long long)other,(unsigned long long)p.endUs);
++    }
++   }
+    static int syncCommit = -1;
+    if(syncCommit < 0) {
+     const char *env = getenv("NEGRONIMETAL_SYNC");

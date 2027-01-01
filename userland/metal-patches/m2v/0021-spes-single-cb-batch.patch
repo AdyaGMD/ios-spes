@@ -1,0 +1,241 @@
+spes: merge consecutive encoders per batch into one primary VkCommandBuffer (inline barrier) and skip dead replay logs with SPES_NO_REPLAY=1
+
+--- a/crates/metal2vulkan-runtime/src/rebind.rs
++++ b/crates/metal2vulkan-runtime/src/rebind.rs
+@@ -167,6 +167,10 @@
+ 
+     /// Whether the device has a buffer over host pages: else no use names one.
+     pub(super) fn any(&self) -> bool {
++        static NO_REPLAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        if *NO_REPLAY.get_or_init(|| std::env::var("SPES_NO_REPLAY").as_deref() == Ok("1")) {
++            return false;
++        }
+         self.live.load(Ordering::Relaxed) > 0
+     }
+ 
+--- a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+@@ -368,6 +368,9 @@
+     pool: Option<CommandPool>,
+     /// The ended encoders' recordings, in encoding order.
+-    recorded: Vec<Recorded>,
++    pub(super) recorded: Vec<Recorded>,
++    /// A primary `VkCommandBuffer` kept open across consecutive encoders in the same batch
++    /// (`(owner_recorded_index, raw)`), ended at commit/event/semaphore/host-step/abandon.
++    pub(super) open_primary: Option<(usize, vk::CommandBuffer)>,
+     /// The encoders split at the event and binary semaphore waits and signals.
+     batches: Batches<Arc<EventShared>, vk::Semaphore>,
+     scheduled: VecDeque<Handler>,
+@@ -885,6 +888,19 @@
+         self.end_encoder(recorded);
+     }
+ 
++    /// End any primary `VkCommandBuffer` kept open across consecutive encoders and attach it to
++    /// its owner recorded slot.
++    pub(super) fn flush_open_primary(&mut self, raw_dev: &ash::Device) -> Result<(), Error> {
++        if let Some((owner, raw)) = self.open_primary.take() {
++            // SAFETY: `raw` is open in this command buffer's pool and only this lock touches it.
++            unsafe { raw_dev.end_command_buffer(raw) }.map_err(vulkan)?;
++            if let Some(rec) = self.recorded.get_mut(owner) {
++                rec.raws.push(raw);
++            }
++        }
++        Ok(())
++    }
++
+     /// An encoder ended with `recorded`: it joins the current batch, or a new one after the
+     /// batch's signals.
+     pub(super) fn end_encoder(&mut self, recorded: Recorded) {
+@@ -1164,6 +1180,7 @@
+                 committing: false,
+                 pool: None,
+                 recorded: Vec::new(),
++                open_primary: None,
+                 batches: Batches::default(),
+                 scheduled: VecDeque::new(),
+                 submission: VecDeque::new(),
+@@ -1471,6 +1488,7 @@
+         if let Some(problem) = state.refusal() {
+             return Err(invalid(call, problem));
+         }
++        state.flush_open_primary(self.0.device.shared().vk())?;
+         add(&mut state.batches);
+         Ok(())
+     }
+@@ -1490,6 +1508,7 @@
+         if let Some(problem) = state.refusal() {
+             return Err(invalid(call, problem));
+         }
++        state.flush_open_primary(self.0.device.shared().vk())?;
+         add(&mut state.batches, Arc::clone(event));
+         Ok(())
+     }
+@@ -1588,6 +1607,7 @@
+             if let Some(problem) = state.refusal() {
+                 return Err(invalid(call, problem));
+             }
++            state.flush_open_primary(device.shared().vk())?;
+             let ended = state.ended.len();
+             if let Some(problem) = failure.as_ref().and_then(|failure| failure.problem(ended)) {
+                 return Err(invalid(call, problem));
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -161,6 +161,8 @@
+ pub(super) struct EncoderCore {
+     open: OpenGuard,
+     raw: vk::CommandBuffer,
++    /// Owner index in `state.recorded` if `raw` was reused from `state.open_primary`.
++    open_primary_owner: Option<usize>,
+     /// The encoder's `VkCommandBuffer`s ended before a segment, in order.
+     ended: Vec<vk::CommandBuffer>,
+     /// The segments it left for commit, `executions_at` counting its own executions.
+@@ -228,6 +230,7 @@
+     fn drop(&mut self) {
+         if !self.ended {
+             let mut state = self.command_buffer.state();
++            let _ = state.flush_open_primary(self.command_buffer.device().shared().vk());
+             state.encoder_open = false;
+             state.abandoned = true;
+         }
+@@ -247,17 +250,31 @@
+         if let Some(problem) = state.refusal() {
+             return Err(invalid(call, problem));
+         }
+-        let raw = command_buffer.allocate_raw(&mut state)?;
++        static SINGLE_CB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let single_cb = *SINGLE_CB.get_or_init(|| std::env::var("SPES_SINGLE_CB").as_deref() != Ok("0"));
+         let device = command_buffer.device().shared().vk();
+-        let begin = vk::CommandBufferBeginInfo::default()
+-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+-        // SAFETY: the command buffer was just allocated from the pool, under the state lock.
+-        unsafe { device.begin_command_buffer(raw, &begin) }.map_err(vulkan)?;
+-        command_buffer
+-            .device()
+-            .shared()
+-            .counts
+-            .command_buffer_begun();
++        let (raw, open_primary_owner) = if single_cb {
++            if let Some((owner, reused)) = state.open_primary.take() {
++                // SAFETY: `reused` is open in this command buffer's pool and outside any render pass.
++                unsafe { Barrier::everything().record(device, reused) };
++                (reused, Some(owner))
++            } else {
++                let raw = command_buffer.allocate_raw(&mut state)?;
++                let begin = vk::CommandBufferBeginInfo::default()
++                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
++                unsafe { device.begin_command_buffer(raw, &begin) }.map_err(vulkan)?;
++                command_buffer.device().shared().counts.command_buffer_begun();
++                (raw, None)
++            }
++        } else {
++            let raw = command_buffer.allocate_raw(&mut state)?;
++            let begin = vk::CommandBufferBeginInfo::default()
++                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
++            // SAFETY: the command buffer was just allocated from the pool, under the state lock.
++            unsafe { device.begin_command_buffer(raw, &begin) }.map_err(vulkan)?;
++            command_buffer.device().shared().counts.command_buffer_begun();
++            (raw, None)
++        };
+         state.encoder_open = true;
+         drop(state);
+         command_buffer
+@@ -271,6 +288,7 @@
+                 ended: false,
+             },
+             raw,
++            open_primary_owner,
+             ended: Vec::new(),
+             segments: Vec::new(),
+             uses: EncoderUses::new(ordered),
+@@ -340,6 +358,7 @@
+                 ended: true,
+             },
+             raw,
++            open_primary_owner: None,
+             ended: Vec::new(),
+             segments: Vec::new(),
+             uses: EncoderUses::new(ordered),
+@@ -812,7 +831,14 @@
+             self.open.command_buffer.state().abandoned = true;
+             return Err(vulkan(error));
+         }
+-        self.ended.push(self.raw);
++        if let Some(owner) = self.open_primary_owner.take() {
++            let mut state = self.open.command_buffer.state();
++            if let Some(rec) = state.recorded.get_mut(owner) {
++                rec.raws.push(self.raw);
++            }
++        } else {
++            self.ended.push(self.raw);
++        }
+         self.raw = next.0;
+         let host = work.gpu_written();
+         if host {
+@@ -881,11 +907,23 @@
+         let counts = &self.device().shared().counts;
+         counts.shadow_copies_planned(copies.len(), texels);
+         self.shadow_copies(&copies);
+-        // SAFETY: as in `barrier`.
+-        unsafe { self.device().shared().vk().end_command_buffer(self.raw) }.map_err(vulkan)?;
++        static SINGLE_CB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let single_cb = *SINGLE_CB.get_or_init(|| std::env::var("SPES_SINGLE_CB").as_deref() != Ok("0"));
++        let keep_open = single_cb
++            && replay.is_none()
++            && self.segments.is_empty()
++            && self.fails_command_buffer.is_none()
++            && !self.faults
++            && self.ended.is_empty()
++            && !self.open.command_buffer.device().shared().rebinds.any();
++        if !keep_open {
++            // SAFETY: as in `barrier`.
++            unsafe { self.device().shared().vk().end_command_buffer(self.raw) }.map_err(vulkan)?;
++        }
+         let EncoderCore {
+             mut open,
+             raw,
++            open_primary_owner,
+             mut ended,
+             segments,
+             uses,
+@@ -899,7 +937,12 @@
+             faults,
+             ..
+         } = self;
+-        ended.push(raw);
++        let mut defer_open = None;
++        if keep_open {
++            defer_open = Some((open_primary_owner, raw));
++        } else if open_primary_owner.is_none() {
++            ended.push(raw);
++        }
+         let keyed = open
+             .command_buffer
+             .device()
+@@ -908,6 +951,14 @@
+             .among(keys.iter().copied());
+         heaps.extend(keyed);
+         let mut state = open.command_buffer.state();
++        if let Some((owner_opt, kept_raw)) = defer_open {
++            let owner = owner_opt.unwrap_or(state.recorded.len());
++            state.open_primary = Some((owner, kept_raw));
++        } else if let Some(owner) = open_primary_owner {
++            if let Some(rec) = state.recorded.get_mut(owner) {
++                rec.raws.push(raw);
++            }
++        }
+         state.use_heaps(heaps);
+         let encoder = state.encoder_ended(kind, keys, residency, taken);
+         if let Some(error) = fails_command_buffer {
+--- a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+@@ -321,6 +321,10 @@
+             work.push(self.record_barriers(&mut state, &globals, &entries, stamps)?);
+         }
+         for (offset, barrier) in barriers.iter().enumerate() {
++            let rec = &state.recorded[start + offset];
++            if offset > 0 && rec.raws.is_empty() && rec.segments.is_empty() {
++                continue;
++            }
+             let globals: Vec<Barrier> = lead.take().into_iter().chain(*barrier).collect();
+             if !globals.is_empty() {
+                 let stamps = Stamps {

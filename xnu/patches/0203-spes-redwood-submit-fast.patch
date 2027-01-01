@@ -1,0 +1,173 @@
+spes: reuse per-client submit scratch buffers, cache resolved gpu_buffer pointers, and fix 0202 spesphase_ms modular wrap
+
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -550,4 +550,6 @@ struct gpu_kept {
+ #define GPU_AHEAD_MAX           16
++#define GPU_SUBMIT_SCRATCH_BOS  256
++#define GPU_SUBMIT_SCRATCH_CMDS 32
+ static TUNABLE(uint32_t, gGPUAhead, "gpu_ahead", 3);
+ static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
+ 
+@@ -571,6 +573,10 @@ class RedwoodGPUUserClient : public IOUserClient
+ 	struct gpu_left         fLeft[GPU_LEFT];
+ 	uint32_t                fLeftCount;
+ 	struct gpu_kept         fKept[GPU_KEPT];
+ 	uint64_t                fKeptBytes;
++	IOLock *                fSubmitLock;            /* 0203: guards reusable submit scratch arrays */
++	struct msm_gem_submit_bo *  fSubmitBos;
++	struct msm_gem_submit_cmd * fSubmitCmds;
++	struct gpu_buffer **    fSubmitBufs;
+ 
+ 	struct gpu_buffer * buffer(uint32_t handle);
+@@ -608,6 +615,13 @@ RedwoodGPUUserClient::start(IOService * provider)
+ 	if (!redwood_gpu_ready() || !IOUserClient::start(provider)) {
+ 		return false;
+ 	}
+ 	fBuffers = IONewZero(struct gpu_buffer, GPU_BUFFERS);
++	fSubmitLock = IOLockAlloc();
++	fSubmitBos = IONew(struct msm_gem_submit_bo, GPU_SUBMIT_SCRATCH_BOS);
++	fSubmitCmds = IONew(struct msm_gem_submit_cmd, GPU_SUBMIT_SCRATCH_CMDS);
++	fSubmitBufs = IONew(struct gpu_buffer *, GPU_SUBMIT_SCRATCH_BOS);
++	if (fBuffers == NULL || fSubmitLock == NULL || fSubmitBos == NULL || fSubmitCmds == NULL || fSubmitBufs == NULL) {
++		return false;
++	}
+ 	return fBuffers != NULL;
+ }
+@@ -725,6 +740,22 @@ RedwoodGPUUserClient::free(void)
+ 	if (fBuffers != NULL) {
+ 		IODelete(fBuffers, struct gpu_buffer, GPU_BUFFERS);
+ 		fBuffers = NULL;
+ 	}
++	if (fSubmitBos != NULL) {
++		IODelete(fSubmitBos, struct msm_gem_submit_bo, GPU_SUBMIT_SCRATCH_BOS);
++		fSubmitBos = NULL;
++	}
++	if (fSubmitCmds != NULL) {
++		IODelete(fSubmitCmds, struct msm_gem_submit_cmd, GPU_SUBMIT_SCRATCH_CMDS);
++		fSubmitCmds = NULL;
++	}
++	if (fSubmitBufs != NULL) {
++		IODelete(fSubmitBufs, struct gpu_buffer *, GPU_SUBMIT_SCRATCH_BOS);
++		fSubmitBufs = NULL;
++	}
++	if (fSubmitLock != NULL) {
++		IOLockFree(fSubmitLock);
++		fSubmitLock = NULL;
++	}
+ 	IOUserClient::free();
+ }
+@@ -1152,6 +1183,8 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ {
+ 	struct msm_gem_submit_bo * bos = NULL;
+ 	struct msm_gem_submit_cmd * cmds = NULL;
++	struct gpu_buffer ** resolved = NULL;
++	bool useScratch = false;
+ 	uint64_t addresses[GPU_SUBMIT_CMDS];
+ 	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
+ 	uint64_t began, nanos, again;
+@@ -1160,9 +1193,18 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 		IOLog("RedwoodGPU: a submission of %u command buffers in %u buffers: not taken\n", request->nr_cmds, request->nr_bos);
+ 		return kIOReturnBadArgument;
+ 	}
+-	bos = IONew(struct msm_gem_submit_bo, request->nr_bos);
+-	cmds = IONew(struct msm_gem_submit_cmd, request->nr_cmds);
++	if (request->nr_bos <= GPU_SUBMIT_SCRATCH_BOS && request->nr_cmds <= GPU_SUBMIT_SCRATCH_CMDS && fSubmitLock != NULL) {
++		IOLockLock(fSubmitLock);
++		bos = fSubmitBos;
++		cmds = fSubmitCmds;
++		resolved = fSubmitBufs;
++		useScratch = true;
++	} else {
++		bos = IONew(struct msm_gem_submit_bo, request->nr_bos);
++		cmds = IONew(struct msm_gem_submit_cmd, request->nr_cmds);
++		resolved = IONew(struct gpu_buffer *, request->nr_bos);
++	}
+-	if (bos == NULL || cmds == NULL) {
++	if (bos == NULL || cmds == NULL || resolved == NULL) {
+ 		ret = kIOReturnNoMemory;
+ 		goto out;
+ 	}
+@@ -1229,7 +1273,8 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 	began = mach_absolute_time();
+ 	nanoseconds_to_absolutetime(GPU_PUSH_AGAIN_MS * NSEC_PER_MSEC, &again);
+ 	for (uint32_t i = 0; i < request->nr_bos; i++) {
+ 		struct gpu_buffer * b = buffer(bos[i].handle);
++		resolved[i] = b;
+ 
+ 		if (b == NULL) {
+ 			continue;
+@@ -1322,7 +1367,7 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 	gGPUStat.flushing += mach_absolute_time() - began;
+ 	gGPUStat.buffers += request->nr_bos;
+ 	for (uint32_t i = 0; i < request->nr_cmds; i++) {
+-		struct gpu_buffer * b = cmds[i].submit_idx < request->nr_bos ? buffer(bos[cmds[i].submit_idx].handle) : NULL;
++		struct gpu_buffer * b = cmds[i].submit_idx < request->nr_bos ? resolved[cmds[i].submit_idx] : NULL;
+ 
+ 		if (cmds[i].type != MSM_SUBMIT_CMD_BUF) {
+ 			continue;                               /* the other kinds are for a GPU shared between address spaces */
+@@ -1361,7 +1406,7 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 		uint64_t ns;
+ 
+ 		for (uint32_t i = 0; i < request->nr_bos; i++) {
+-			struct gpu_buffer * b = buffer(bos[i].handle);
++			struct gpu_buffer * b = resolved[i];
+ 
+ 			big += b != NULL && b->size >= (4u << 20);
+ 		}
+@@ -1382,7 +1427,7 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 	 * told; the last submission of a frame names the surface the frame is drawn into.)
+ 	 */
+ 	for (uint32_t i = 0; request->fence != 0 && i < request->nr_bos; i++) {
+-		struct gpu_buffer * b = buffer(bos[i].handle);
++		struct gpu_buffer * b = resolved[i];
+ 
+ 		if (b != NULL) {
+ 			b->fence = request->fence;
+@@ -1447,11 +1492,18 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 	IOLockUnlock(gGPULock);
+ 	ret = request->fence != 0 ? kIOReturnSuccess : kIOReturnTimeout;
+ out:
+-	if (bos != NULL) {
+-		IODelete(bos, struct msm_gem_submit_bo, request->nr_bos);
+-	}
+-	if (cmds != NULL) {
+-		IODelete(cmds, struct msm_gem_submit_cmd, request->nr_cmds);
++	if (useScratch) {
++		IOLockUnlock(fSubmitLock);
++	} else {
++		if (bos != NULL) {
++			IODelete(bos, struct msm_gem_submit_bo, request->nr_bos);
++		}
++		if (cmds != NULL) {
++			IODelete(cmds, struct msm_gem_submit_cmd, request->nr_cmds);
++		}
++		if (resolved != NULL) {
++			IODelete(resolved, struct gpu_buffer *, request->nr_bos);
++		}
+ 	}
+ 	return ret;
+ }
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -79,9 +79,15 @@ sweet_fb_other_submit(void)
+ 		absolutetime_to_nanoseconds(now - prev, &dt_ns);
+ 		absolutetime_to_nanoseconds(now - vs, &el_ns);
+ 		uint64_t target_ns = (uint64_t)sweet_phase_ms * 1000000ull;
+-		if (dt_ns >= 10000000ull && dt_ns <= 25000000ull && el_ns < target_ns) {
+-			uint32_t wait_ms = (uint32_t)((target_ns - el_ns) / 1000000ull);
+-			if (wait_ms > 0 && wait_ms <= 12) {
++		if (dt_ns >= 10000000ull && dt_ns <= 25000000ull) {
++			uint64_t wait_ns = 0;
++			if (el_ns + 1000000ull < target_ns) {
++				wait_ns = target_ns - el_ns;
++			} else if (el_ns > target_ns + 2000000ull && el_ns < 16667000ull) {
++				wait_ns = 16667000ull + target_ns - el_ns;
++			}
++			uint32_t wait_ms = (uint32_t)(wait_ns / 1000000ull);
++			if (wait_ms > 0 && wait_ms <= 16) {
+ 				IOSleep(wait_ms);
+ 				now = mach_absolute_time();
+ 			}

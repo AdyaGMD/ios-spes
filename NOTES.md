@@ -148,6 +148,83 @@ Observed (2027-01-01 speed runs `b93`–`b111`, logs in `research/loop/` and pee
     - `GD_s ∈ [0, 3 ms]` (`b121` `1.6`, `b126` `1.2`, `b122 b0` `0.7`) → `BB_n = 11–13 ms` → `BB_g` misses `v_next` → `235–251 f/5 s`.
     - `GD_s = 15.5–16.2 ms` (`b110b`, `b115`, `b122 b1`) → `BB_n = 8.0–9.9 ms` → `256–279 f/5 s` (`b122 b1` `34/33` locked).
     - **`GD_s = 10.1 ms` + `spessnap_ms=10` (`b125`) → `BB_n = 2.4–5.5 ms`, `BB_g = 8.8 ms` (`7.9 ms` headroom!), `busy = 929`, `dws = 1` → `301/301` (`60.0 fps`, `0` `2v`/`3v`/`4v`) twice, 8 straight windows at `293–301 f/5 s`!**
+- **`b127-gd-phase10`** (`all79-snap12-phase10.img` = `kernel 0202`, `spessnap_ms=12 spesphase_ms=10`, `b126` root, `shots-all79-b127-gd-phase10.png` crisp):
+  - `14` windows `>=100`: `[186, 269, 263, 272, 275, 247, 248, 271, 258, 279, 239, 268, 289, 288]`, **`mean 260.9 f/5 s` (`266.6` steady)**, `1v 237.9`, `2v 12.4`, `3v 8.0`, `4v 1.9`, `GPU 3.60–3.88 ms`, `cbs 1,936–2,138/5s`. `0202`'s `if (el_ns < target_ns)` did not wrap `GD_s = 15.8 ms` down to `10 ms`.
+- **`b128-gd-snap14`** (`all79-snap14.img` = `kernel 0202`, `spessnap_ms=14 spesphase_ms=0`, `b126` root, `shots-all79-b128-gd-snap14.png` crisp):
+  - **Highest consistent no-bar GD mean**: `14` windows `>=100`: `[191, 260, 260, 274, 271, 271, 275, 285, 262, 285, 268, 275, 269, 271]`, **`mean 265.5 f/5 s` (`271.2` steady)**, `1v 247.9`, `2v 5.6`, `3v 8.0`, `4v 3.4`, `GPU 3.64–3.82 ms`, `cbs 2,013–2,119/5s`.
+  - `SWEET TR` `BB n→s (CPU)`: **`min 0.3, med 1.7, max 5.4 ms`** (`[1.8, 0.4, 2.1, 0.4, ...]`); `BB s→g (GPU)`: **`med 2.7 ms`**; `BB n→g (tot)`: **`med 4.4 ms` (`2.8–5.5 ms`)**.
+- **`b129-gd-bar-back-snap14`** (`all79-snap14.img`, **`b129-restore-bar` root**: **`SPES_FAST_BAR=1` REMOVED** per user request to keep authentic iOS Home Indicator swipe bar; `NegroniMetal` `0a8fb59d...`, `shots-all79-b129-gd-bar-back-snap14.png` bar visible & crisp):
+  - `bardrop=0, lazyskip=0`, `fills held 4,842 hidden 4,703 loadskip 2,284`.
+  - `14` windows: `[206, 160, 172, 165, 173, 158, 177, 163, 169, 164, 171, 168, 167, 166]`, **`mean 169.9 f/5 s`**, `1v 83.2`, `2v 49.0`, `3v 31.8`, `4v 5.6`.
+  - **Root cause of bar slowdown is CPU, NOT GPU**: `GPU worked` rose only **`+0.38 ms`** (`3.72 → 4.10 ms`; `rp1 dr5 = 2.8–3.0 ms`, `rp7 dr16 = 3.2–3.5 ms`), **but** `TR BB n→s (CPU)` exploded on odd (`rp7`) frames from **`1.8–2.3 ms` → `8.7–12.2 ms`** (`age = 7,250–10,987 us` vs `rp1` `1,825 us`, `scheduled = 555–1,019 us`), pushing `BB n→g` to **`12.5–17.0 ms`**.
+  - `peek-b129/metal.log` vs `peek-b126` (`backboardd`): `command_buffers_submitted` **`4.29 → 13.17 / commit`** (`3,240/5s` total vs `2,065`), `argument_tables_retained` **`4.39 → 28.51 / commit` (`6.5×`)**, `draw_states_recorded` **`23.0 → 151.2 / commit` (`6.6×`)**, `replay_logs_kept` **`1.50 → 3.45 / commit`**.
+- **`b130-gd-bar-back-phase11`** (`all79-snap14-phase11.img`, `spessnap_ms=14 spesphase_ms=11`, `b129` root with bar ON, `shots-all79-b130-gd-bar-back-phase11.png` bar visible & crisp):
+  - `14` windows: `[199, 203, 166, 189, 165, 184, 174, 188, 159, 180, 159, 190, 157, 181]`, **`mean 178.1 f/5 s`**, `1v 103.1`, `2v 33.1`, `3v 37.4`, `4v 3.9`, `GPU 3.87–4.16 ms`, `cbs 3,201–3,401/5s`. `TR BB n→s`: **`9.7–13.3 ms`** on odd (`rp7`) frames, `0.5–0.7 ms` on even (`rp1`) frames (`n→g` up to `16.5 ms`).
+- **`b131-rp7-prof`** (`all79-snap14.img`, `frontend/0021-spes-rp7-prof.patch`, bar ON, `shots-all79-b131-rp7-prof.png` bar visible & crisp):
+  - **EXACT microsecond breakdown (`N=15` `rp7` commits, `13.0` draws/cb, `age = 7,726 us` mean)**:
+    - `gap` (CoreAnimation itself): **`299 us` (`3.9%`)** — CA is basically free!
+    - **`drw` (`nmb_render_draw*`)**: **`3,106 us` (`40.2%`, `239 us / draw`!)**
+    - **`end` (`nmb_encoder_end`)**: **`1,900 us` (`24.6%`, `271 us / pass`!)**
+    - **`oth` (`set*` state calls)**: **`1,560 us` (`20.2%`, `120 us / draw`!)**
+    - **`new` (`nmb_render_encoder_new`)**: **`666 us` (`8.6%`, `95 us / pass`!)**
+    - `commit` call: `~586–1,006 us`; `flushSurfaces`: `0–1 us`.
+  - `rp1` (`dr3`): `age=1,917`, `new=178`, `drw=630 (210/dr)`, `oth=646 (215/dr)`, `end=258`, `gap=40`.
+  - Home/Library `rp6` (`dr42+7+3+3+1+10`): `age=7,565`, `commit=1,006`, `[0] dr42`: `drw=2,675 (64/dr)`, `oth=1,329`, `end=247`.
+  - **94% of the CPU time is inside `NegroniMetal` + `metal2vulkan`, NOT CoreAnimation or `RedwoodGPU` cache flush (`14 us/sub`).**
+- **`b132-m2v-prof`** (`all79-snap14.img`, `m2v/0018-spes-draw-prof.patch`, bar ON):
+  - **Home (`m2vprof.log`)**: `DRAW tot=63 settle=7 uses=3 pipe=0 bind=4 desc=1 rec=7 unm=41 (us/dr)`; `PASS bsec=14 end_tot=200 esec=1 exec=37 core=21 unm=141 (us/pass)`.
+  - **GD steady (`m2vprof.log`)**: `DRAW tot=297 settle=43 uses=16 pipe=6 bind=19 desc=7 rec=50 unm=156 (53%) (us/dr)`; `PASS bsec=21 end_tot=325 esec=2 exec=59 core=33 unm=231 (71%) (us/pass)`.
+  - **`DRAW`/`PASS` oscillated in sync with `pace`** (`155↔185 f/5 s`, `DRAW 160↔309 us/dr`, `PASS 225↔325 us/pass`).
+  - **SMOKING GUN for `PASS unm = 141–231 us/pass` (`71%`)**: `render_target::final_pass()` (`vkCreateRenderPass2`) and `render_target::framebuffer()` (`vkCreateFramebuffer`) are **completely uncached** — creating & destroying **`28` Vulkan objects per `rp7` frame** (`48` per `rp12` frame on Home/Library)! Also `render.rs` called `std::env::var("SPES_FAST_CLEAR")` on every pass, and `NativeBridgeMetalFrontend.mm` used `objc_setAssociatedObject`/`getAssociatedObject` on every raster state change.
+  - Note: verified boot log `SWEET CPU: 4/4 CPUs (mpidr 0x100..0x103 = Gold A73)`, `SPES CPUFREQ: gold: 7 states, 0 (300 MHz) -> 6 (2400 MHz)`.
+- **`b133-rp-fb-cache`** (`all79-snap14.img`, `m2v/0019-spes-cache-renderpass-fb.patch` + `frontend/0022-spes-fast-raster-ivars.patch`, bar ON, `shots-all79-b133-rp-fb-cache.png` crisp & bar visible):
+  - `m2vprof.log`: `PASS end_tot` dropped **`325 → 288–292 us/pass` (`-33 to -37 us/pass`)**; `RedwoodGPU` `buffers named` dropped **`74,600–88,000 → 62,896–68,262/5 s` (`-16,000`)**.
+  - Remaining bottleneck: `DRAW tot = 293–301 us/dr` (`unm = 156 us/dr`, `53%`) and `PASS end_tot = 288 us/pass` (`unm = 193 us/pass`, `67%`); `pace` `152–165 f/5 s`, `GPU 4.00–4.15 ms`. Adding `m2v/0020` to split the exact unmeasured buckets inside `draw_resident` and `end_pass` + report RP/FB cache hit rates.
+- **`b134-unm-prof`** (`all79-snap14.img`, `m2v/0020-spes-unm-prof.patch`, bar ON):
+  - **RP/FB cache hit rates**: **`rp=128/0` (`100.0%` hit!)**, **`fb=36/92` (`72%` miss!)** — `~5` transient textures created/dropped per `rp7` frame (consistent with davinci `9c7b4fa` `MTLHeap` churn!).
+  - **`m2vprof.log` all 18 buckets**:
+    - Home (`tot=60`): `pre=4 set=7 inst=7 nxt=3 use=3 mid=3 pip=0 bnd=4 dsc=1 pst=4 rec=5 | a=17 b=15 c=7 d=35 exec=43 e=8 core=21`
+    - GD fast (`tot=159`): `pre=9 set=25 inst=16 nxt=8 use=6 mid=9 pip=3 bnd=11 dsc=5 pst=13 rec=26 | a=18 b=16 c=6 d=34 exec=42 e=8 core=20`
+    - GD slow (`tot=309`): `pre=21 set=44 inst=31 nxt=18 use=15 mid=19 pip=6 bnd=18 dsc=8 pst=30 rec=50 | a=28 b=23 c=8 d=51 exec=62 e=11 core=33`
+  - Every single one of 18 unrelated buckets scaled `1.5–2.5×` together between fast and slow; `pace` `[186, 156, 189, 157, 196, 161, 177, 152, 174, 159, 177, 160, 181]` (peak **`196 f/5 s`, `136` `1v`**!).
+- **`b135-mhz-probe`** (`all79-snap14.img`, `frontend/0023-spes-mhz-probe.patch`, bar ON):
+  - **Gold CPU clock verified 100% locked at `2.40 GHz` (`loop100k = 41–42 us` on every single `rp1`/`rp6`/`rp7`/`rp8` frame from `age=1,824` to `age=15,506`)!** Zero CPU throttling!
+  - `SPES MEM: after the DDR vote: read 7844 MB/s, 160 ns a dependent read`; `SPES GPU: core clock measured 1114 MHz`.
+  - Next: testing davinci `9c7b4fa` (`m2v/0021-spes-heap-reuse.patch`, `SPES_HEAP_REUSE=0` in `backboardd` + `frontend/0024` heap counters) in `b136-heap-reuse0`.
+- **`b136-heap-reuse0`** (`all79-snap14.img`, `m2v/0021` `SPES_HEAP_REUSE=0` + `frontend/0024`, bar ON, `shots-all79-b136-heap-reuse0.png` crisp & bar visible):
+  - **davinci `9c7b4fa` ruled out on iOS 16.7**: **`heap=0 tex=0/0 buf=0`** on every single `PROF` line (`backboardd` creates **0** `MTLHeap`s on iOS 16.7). Reverted `m2v/0021` and dropped `SPES_HEAP_REUSE=0`.
+  - **HUGE `rp7` swing observed at constant `2.40 GHz` (`loop100k = 41–42 us`!)**:
+    - Slow phase (`pace 157–160`, `GPU 4,107–4,145 us`): `rp7 age = 10,525–12,177 us` (`[5] 17x629: gap=48, new=92, drw=722, oth=196, end=336`).
+    - Fast phase (`pace 175–184`, `GPU 3,721–3,852 us`): **`rp7 age = 4,113–4,840 us`** (**`2.5–3.0×` faster** — `[5] 17x629: gap=16, new=31, drw=164, oth=75, end=108`!).
+  - Running `b137-mem-probe` (`frontend/0025`: 2 MB pointer-chase `dep`, sequential read `seq`, `loop100k`, `getpid` `sys`) to pinpoint why *every* memory-touching phase swings `2.5–4.4×` while `loop100k` stays locked at `42 us`.
+- **`b137-mem-probe`** (`all79-snap14.img`, `frontend/0025`, bar ON):
+  - **SMOKING GUN: 2.6–3.2× STREAMING DDR BANDWIDTH COLLAPSE!**
+    - `loop` (CPU freq) = **`83–84 us` CONSTANT**; `dep` (DDR random latency) = **`169–201 us` CONSTANT**; `sys` (`20× getpid`) = **`0–3 us`**.
+    - **`seq` (2 MB streaming read)**:
+      - Fast `rp7` (`age = 3.83–7.57 ms`): **`seq = 349–458 us` (`4.6–6.0 GB/s`)**!
+      - Slow `rp7` (`age = 9.44–12.40 ms`): **`seq = 805–1,145 us` (`1.8–2.6 GB/s`, `2.6–3.2×` slower!)** (`rp1` even hit `5,311 us` = `0.39 GB/s`).
+  - `pace` peaked at **`195 f/5 s` (`135` `1v`)**; `SPES MEM` boot test: `7,311 → 7,844 MB/s` (`168 → 160 ns`) with `spesddr_khz=2133000`.
+  - Confirmed `NativeMetalObjects.h:180`: `NegroniMetal` never rebinds live backing ranges, so `m2v`'s `replay_logs_kept` (`1.3 MB/5s` GD, `4.6 MB/5s` Home) is 100% wasted DRAM traffic!
+  - Next: **`b138-single-cb`** (`m2v/0021-spes-single-cb-batch.patch`: merge consecutive encoders in a batch into ONE primary `VkCommandBuffer` with inline `Barrier::everything()`, skip redundant inter-encoder barrier CBs, and `SPES_NO_REPLAY=1` to stop dead `RenderLog`/`CallLog` allocations).
+- **`b138-single-cb`** (`all79-snap14.img`, `m2v/0021-spes-single-cb-batch.patch`, `SPES_NO_REPLAY=1`, `SPES_FAST_CLEAR=1`, `SPES_METAL_WORK=1`, bar ON, `shots-all79-b138-single-cb.png` razor sharp & bar visible):
+  - **Massive architectural/overhead reductions verified** (vs `b134`/`b137`, same 5 s GD window):
+    - `command_buffers_submitted`: **`2,353–2,403 → 459–501` (`-80%`, `~5.2×` fewer Vulkan CBs; exact `3 × queue_submissions` = `lead` + merged `work` + `finale`)**.
+    - `command_buffers_begun`: **`2,529–2,579 → 1,546–1,602` (`-38%`)**.
+    - `replay_logs_kept`: **`616–629 → 0` (`-100%`; `1.21–1.31 MB/5 s` dead DRAM copy eliminated)**.
+    - `RedwoodGPU command buffers`: **`3,200–3,320 → 1,364–1,377` (`-58%`)**.
+    - `RedwoodGPU buffers named`: **`73,835–90,352 → 39,205–44,263` (`-50%`)**; cache flush **`14–16 → 11–12 us/sub`** (`0 KB` flushed).
+    - `m2v/0019` RP/FB cache: **`rp=128/0, fb=128/0` (`100%` hit in steady state!)** after warmup (`76/52 → 109/19 → 119/9 → 127/1 → 128/0`).
+    - `PASS tot`: **`309 → 270–292 us/pass`** (`bsec 21 → 15–20`, `core 33 → 21–28`).
+  - **Confirmed why `GD` `pace` stayed `152–175` (avg `162.9`, `1v=86.4`) despite `-80%` CBs and `-100%` replay**:
+    - Home Screen (before GD, idle GPU/DDR): **`DRAW tot = 80–99 us/dr`** (`pre=4 set=10–16 inst=9–11 nxt=3–4 use=4–5 mid=5–6 pip=2 bnd=4–6 dsc=2–4 pst=5–7 rec=12–15`).
+    - GD running (`rb-busy = 1,616 M / 1,114 MHz = 1.45 s / 5 s = 29%`): **`DRAW tot = 278–299 us/dr` (`3.2×` slower across every bucket!)**, `PROF rp7 age = 6,753–12,571 us` (mostly `8.8–12.6 ms`, `commit = 396–684 us`, `[0] dr1 oth = 587–1,253 us`).
+    - Next: (1) fold `lead` + `finale` + eliminate `attachments.to_vec()` + cut `settle_draw`/`draw_resident`/`end_pass` allocations in `m2v/0022`, (2) optimize `RedwoodGPU::submit()` scratch buffers + single walk (`0203`) and test fixed `spesphase_ms` wrap so `BB`'s `rp7` avoids `GD`'s DDR burst!
+- **`b139-zero-alloc`** (`all79-snap14.img`, `m2v/0022-spes-zero-alloc-hotpath.patch` + `frontend/0023-spes-fast-wall-key.patch`, bar ON, `shots-all79-b139-zero-alloc.png` razor sharp & bar visible):
+  - **Home Screen `DRAW` (idle GPU/DDR)**: dropped **`80–99 → 60–79 us/dr` (`-20%`!)** (`set 10–16 → 6–9`, `rec 12–15 → 7–9`, `inst 9–11 → 7–8`, `dsc 2–4 → 1–2`).
+  - **GD `DRAW` / `PASS`**: `DRAW` **`295 → 195–269 us/dr`** (`set 41 → 26–36`, `rec 49 → 33–45`); `PASS` **`289 → 231–286 us/pass`** (`bsec 18 → 14–17`). `PROF rp7` `age = 7,154–9,648 us` (down from `8,762–12,571 us`).
+  - **GD `pace:`**: peak **`201 f/5 s` (`40.2 fps`, `133` `1v`, `polls busy 471`, `drawn while shown 39`)** — new post-bar-restore peak! Mean **`170.3`** (`1v=88.4`) over 14 windows (vs `162.9` in `b138`), alternating every 5s (`[201,164,192,166,181,163,176,158,178,158,170,159,167]`) because `spesphase_ms=0`.
+  - Also spotted why `fb` hit rate varies: landscape `rp7` (`17x629/5x81/7x83`) gives `fb=128/0 (100%)`, whereas `565x1220/74x156/76x158` bar passes gave `fb=37/91 (29%)` (transient views evicted on `ImageObjects::drop`!).
+  - Next: build **`kernel 0203`** (`xnu/patches/0203-spes-redwood-submit-fast.patch`: per-client reusable `bos`/`cmds`/`resolved` scratch buffers + single `buffer()` walk + fixed `0202` `spesphase_ms` modular wrap with deadband) via `tools/ci-kernel.sh games xnu/out-0203`.
 - **Next**:
   1. Build **`kernel 0202`** (`xnu/patches/0202-spes-game-submit-phase.patch`): `spesphase_ms` (default `0`; aligns steady 60 Hz non-`backboardd` submits to `v + spesphase_ms` so every boot hits `b125`'s `GD_s = 10 ms` sweet spot!) + widen `0201` snap ceiling `16.667 → 20 ms` (catches `v_dt > 16.67 ms` jitter like `b122`'s `f246@249.2`).
   2. Test `all79` (`kernel 0202`, `spessnap_ms=12`, `spesphase_ms=10`) with `b126` (`frontend/0020`, `3.76 ms` GPU -> `~9 ms` headroom!) to verify deterministic `300/300` (`60.0 fps`) GD across boots.

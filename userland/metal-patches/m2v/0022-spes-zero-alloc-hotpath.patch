@@ -1,0 +1,262 @@
+spes: zero-alloc inline keys for final_pass/framebuffer cache and skip empty BTreeSet/Vec allocations in settle_draw/draw_resident/end_pass
+
+--- a/crates/metal2vulkan-runtime/src/render_target.rs
++++ b/crates/metal2vulkan-runtime/src/render_target.rs
+@@ -675,9 +675,11 @@
+ #[derive(Hash, PartialEq, Eq)]
+ struct FinalPassKey {
+     shape: PassShape,
+-    colors: Vec<Ops>,
++    colors: [Ops; 8],
++    colors_len: u8,
+     depth_stencil: Option<Ops>,
+-    resolves: Vec<Ops>,
++    resolves: [Ops; 8],
++    resolves_len: u8,
+     depth_stencil_resolve: Option<Ops>,
+     resolving: bool,
+ }
+@@ -685,7 +687,8 @@
+ #[derive(Hash, PartialEq, Eq)]
+ struct FramebufferKey {
+     pass: vk::RenderPass,
+-    attachments: Vec<vk::ImageView>,
++    attachments: [vk::ImageView; 8],
++    attachments_len: u8,
+     extent: [u32; 2],
+     layers: u32,
+ }
+@@ -706,7 +709,7 @@
+             return;
+         }
+         self.framebuffers.retain(|key, &mut fb| {
+-            let dead = key.attachments.iter().any(|v| views.contains(v));
++            let dead = key.attachments[..key.attachments_len as usize].iter().any(|v| views.contains(v));
+             if dead {
+                 // SAFETY: caller drops ImageObjects only after all pending CBs using its views finished.
+                 unsafe { release::object(raw, fb) };
+@@ -793,6 +796,71 @@
+     }
+     let anchor = shape.anchor(device.compile_device().profile());
+     let dont_care = DontCare::of(device);
++    let mut colors_arr = [KEEP; 8];
++    let mut colors_len = 0usize;
++    let mut colors_overflow = false;
++    for (index, color) in layout.colors.iter().enumerate() {
++        if let Some(color) = color.as_ref() {
++            let op = color_ops(color, anchor == Some(index as u32), at, dont_care);
++            if colors_len < 8 {
++                colors_arr[colors_len] = op;
++                colors_len += 1;
++            } else {
++                colors_overflow = true;
++            }
++        }
++    }
++    let depth_stencil = layout
++        .depth_stencil
++        .as_ref()
++        .map(|ds| depth_stencil_ops(layout, ds, at, dont_care));
++    let resolves_count = layout
++        .colors
++        .iter()
++        .filter(|c| subpass_resolve(c.as_ref()).is_some())
++        .count();
++    let ds_resolve = subpass_step(layout).map(step_ops);
++    if !colors_overflow && resolves_count <= 8 {
++        let mut resolves_arr = [KEEP; 8];
++        for slot in &mut resolves_arr[..resolves_count] {
++            *slot = RESOLVED;
++        }
++        let key = FinalPassKey {
++            shape: shape.clone(),
++            colors: colors_arr,
++            colors_len: colors_len as u8,
++            depth_stencil,
++            resolves: resolves_arr,
++            resolves_len: resolves_count as u8,
++            depth_stencil_resolve: ds_resolve,
++            resolving: at.last,
++        };
++        let kept = &device.shared().compatible_passes;
++        if let Some(&raw) = lock(kept).final_passes.get(&key) {
++            crate::render::spes_rp_hit();
++            return Ok(RenderPassObject::kept(device, raw));
++        }
++        crate::render::spes_rp_miss();
++        let pass = create(
++            device,
++            &key.shape,
++            &key.colors[..key.colors_len as usize],
++            key.depth_stencil,
++            &key.resolves[..key.resolves_len as usize],
++            key.depth_stencil_resolve,
++            key.resolving,
++        )?;
++        let mut cache = lock(kept);
++        if pass.owner == Owner::Holders
++            && cache.final_passes.len() < KEPT_FINAL_PASSES
++            && !cache.final_passes.contains_key(&key)
++        {
++            let raw = pass.into_kept();
++            cache.final_passes.insert(key, raw);
++            return Ok(RenderPassObject::kept(device, raw));
++        }
++        return Ok(pass);
++    }
+     let colors: Vec<Ops> = layout
+         .colors
+         .iter()
+@@ -800,52 +868,8 @@
+         .filter_map(|(index, color)| Some((index, color.as_ref()?)))
+         .map(|(index, color)| color_ops(color, anchor == Some(index as u32), at, dont_care))
+         .collect();
+-    let depth_stencil = layout
+-        .depth_stencil
+-        .as_ref()
+-        .map(|ds| depth_stencil_ops(layout, ds, at, dont_care));
+-    let resolves = vec![
+-        RESOLVED;
+-        layout
+-            .colors
+-            .iter()
+-            .filter(|c| subpass_resolve(c.as_ref()).is_some())
+-            .count()
+-    ];
+-    let ds_resolve = subpass_step(layout).map(step_ops);
+-    let key = FinalPassKey {
+-        shape: shape.clone(),
+-        colors,
+-        depth_stencil,
+-        resolves,
+-        depth_stencil_resolve: ds_resolve,
+-        resolving: at.last,
+-    };
+-    let kept = &device.shared().compatible_passes;
+-    if let Some(&raw) = lock(kept).final_passes.get(&key) {
+-        crate::render::spes_rp_hit();
+-        return Ok(RenderPassObject::kept(device, raw));
+-    }
+-    crate::render::spes_rp_miss();
+-    let pass = create(
+-        device,
+-        &key.shape,
+-        &key.colors,
+-        key.depth_stencil,
+-        &key.resolves,
+-        key.depth_stencil_resolve,
+-        key.resolving,
+-    )?;
+-    let mut cache = lock(kept);
+-    if pass.owner == Owner::Holders
+-        && cache.final_passes.len() < KEPT_FINAL_PASSES
+-        && !cache.final_passes.contains_key(&key)
+-    {
+-        let raw = pass.into_kept();
+-        cache.final_passes.insert(key, raw);
+-        return Ok(RenderPassObject::kept(device, raw));
+-    }
+-    Ok(pass)
++    let resolves = vec![RESOLVED; resolves_count];
++    create(device, shape, &colors, depth_stencil, &resolves, ds_resolve, at.last)
+ }
+ 
+ /// The operations of color attachment `color` in an instance at `at`, the sample planes'
+@@ -1530,10 +1554,13 @@
+         .width(width)
+         .height(height)
+         .layers(layers);
+-    if !attachments.is_empty() {
++    if !attachments.is_empty() && attachments.len() <= 8 {
++        let mut arr = [vk::ImageView::null(); 8];
++        arr[..attachments.len()].copy_from_slice(attachments);
+         let key = FramebufferKey {
+             pass: pass.raw,
+-            attachments: attachments.to_vec(),
++            attachments: arr,
++            attachments_len: attachments.len() as u8,
+             extent: [width, height],
+             layers,
+         };
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3928,6 +3928,10 @@
+         // (`next_instance`), so no clear is lost.
+         let mut reformat_copies = Vec::with_capacity(count);
+         for (index, instance) in instances.iter().enumerate() {
++            if !instance.reformats.iter().any(|r| r.copies) {
++                reformat_copies.push((None, None));
++                continue;
++            }
+             let last = index + 1 == count && !resolve_after;
+             let pairs: Vec<_> = instance
+                 .reformats
+@@ -6849,7 +6853,11 @@
+         let objects = Arc::clone(variant.objects());
+         // Set 0 per draw; set 1 the device's (written below, once nothing refuses).
+         let mut writes = bound.writes;
+-        let heap_writes: Vec<_> = writes.extract_if(.., |write| write.set > 0).collect();
++        let heap_writes: Vec<_> = if writes.iter().any(|write| write.set > 0) {
++            writes.extract_if(.., |write| write.set > 0).collect()
++        } else {
++            Vec::new()
++        };
+         let _sp_d0 = std::time::Instant::now();
+         let set = objects.set_zero(&mut self.core.command_buffer().state().descriptors)?;
+         // SAFETY: the set was just allocated and no command uses it yet; every buffer, view
+@@ -7740,11 +7748,14 @@
+         // reads and writes beside the codes (`render/extended_shadow.rs`); its interlocked
+         // colors are the others.
+         let mut shadows = self.extended_shadows_bound();
+-        let mut interlocked: BTreeSet<u32> = self
+-            .interlocked_colors(pipeline)
+-            .difference(&shadows)
+-            .copied()
+-            .collect();
++        let mut interlocked: BTreeSet<u32> = if shadows.is_empty() {
++            self.interlocked_colors(pipeline)
++        } else {
++            self.interlocked_colors(pipeline)
++                .difference(&shadows)
++                .copied()
++                .collect()
++        };
+         let interface = &pipeline.base().interface;
+         loop {
+             let mut reshape = self.refresh_bind_state(
+@@ -7766,17 +7777,29 @@
+                 &mut state.depth_clamp_range,
+                 settings.written_clamp.map(|w| w.range),
+             );
+-            reshape.field(&mut state.zeroed_colors, settings.zeroed_colors.clone());
+-            reshape.field(&mut state.dropped_colors, settings.dropped_colors.clone());
+-            reshape.field(&mut state.interlocked_colors, interlocked.clone());
+-            reshape.field(&mut state.extended_shadows, shadows.clone());
++            if !state.zeroed_colors.is_empty() || !settings.zeroed_colors.is_empty() {
++                reshape.field(&mut state.zeroed_colors, settings.zeroed_colors.clone());
++            }
++            if !state.dropped_colors.is_empty() || !settings.dropped_colors.is_empty() {
++                reshape.field(&mut state.dropped_colors, settings.dropped_colors.clone());
++            }
++            if !state.interlocked_colors.is_empty() || !interlocked.is_empty() {
++                reshape.field(&mut state.interlocked_colors, interlocked.clone());
++            }
++            if !state.extended_shadows.is_empty() || !shadows.is_empty() {
++                reshape.field(&mut state.extended_shadows, shadows.clone());
++            }
+             let depth_stencil = match &settings.failing_state {
+                 Some(failing) => failing.failing_depth(),
+                 None => self.state.depth_stencil_descriptor(),
+             };
+             reshape.field(&mut state.depth_stencil, depth_stencil);
+-            let stored: BTreeSet<u32> = interlocked.union(&shadows).copied().collect();
+-            let tests = self.fragment_tests(pipeline, &state.depth_stencil, &stored);
++            let tests = if interlocked.is_empty() && shadows.is_empty() {
++                self.fragment_tests(pipeline, &state.depth_stencil, &interlocked)
++            } else {
++                let stored: BTreeSet<u32> = interlocked.union(&shadows).copied().collect();
++                self.fragment_tests(pipeline, &state.depth_stencil, &stored)
++            };
+             reshape.field(&mut state.fragment_tests, tests);
+             let tiles = settings.tiles.map(|(tile, area)| {
+                 let memory = self

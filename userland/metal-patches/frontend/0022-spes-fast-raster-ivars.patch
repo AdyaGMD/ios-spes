@@ -1,0 +1,32 @@
+spes: replace objc_setAssociatedObject/getAssociatedObject in NBRenderEncoder raster state with plain ivars and skip redundant calls
+
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -976,6 +976,7 @@
+  MTLScissorRect _spesC1Clip;
+  uint64_t _spesW,_spesH;int _spesLoad0,_spesStore0;
+  uint64_t _spesEncStartUs,_spesNewUs,_spesDrawUs,_spesGapUs;uint32_t _spesEncDraws;
++ uint64_t _cull,_winding,_fill;bool _rasterSent;
+  int _wall;                                   // 0: no, 1: the pass's first draws are looked at
+  bool _wallHolding;
+  @private
+@@ -1570,13 +1571,12 @@
+  if(_spesDrop)return;
+  if(_spesLazy && ![self spesMaterialize])return;
+  [self spesFlush];
+- NSNumber *cull=objc_getAssociatedObject(self,"cull"),*winding=objc_getAssociatedObject(self,"winding"),*fill=objc_getAssociatedObject(self,"fill");
+- _odd=true;
+- [self check:nmb_render_set_raster(self.handle,cull.unsignedLongLongValue,winding.unsignedLongLongValue,fill.unsignedLongLongValue) what:"raster state"];
+-}
+-- (void)setCullMode:(MTLCullMode)m {if(_spesDrop)return;objc_setAssociatedObject(self,"cull",@(m),OBJC_ASSOCIATION_RETAIN);[self raster];}
+-- (void)setFrontFacingWinding:(MTLWinding)w {if(_spesDrop)return;objc_setAssociatedObject(self,"winding",@(w),OBJC_ASSOCIATION_RETAIN);[self raster];}
+-- (void)setTriangleFillMode:(MTLTriangleFillMode)f {if(_spesDrop)return;objc_setAssociatedObject(self,"fill",@(f),OBJC_ASSOCIATION_RETAIN);[self raster];}
++ _odd=true;_rasterSent=true;
++ [self check:nmb_render_set_raster(self.handle,_cull,_winding,_fill) what:"raster state"];
++}
++- (void)setCullMode:(MTLCullMode)m {if(_spesDrop)return;if(_rasterSent && _cull==(uint64_t)m)return;_cull=(uint64_t)m;[self raster];}
++- (void)setFrontFacingWinding:(MTLWinding)w {if(_spesDrop)return;if(_rasterSent && _winding==(uint64_t)w)return;_winding=(uint64_t)w;[self raster];}
++- (void)setTriangleFillMode:(MTLTriangleFillMode)f {if(_spesDrop)return;if(_rasterSent && _fill==(uint64_t)f)return;_fill=(uint64_t)f;[self raster];}
+ - (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
+  if(_spesDrop)return;
+  if(_spesLazy && ![self spesMaterialize])return;

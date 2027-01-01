@@ -1,0 +1,252 @@
+spes: cache final VkRenderPass and VkFramebuffer handles in KeptCompatible (evicted on ImageObjects::drop), cache SPES_FAST_CLEAR env
+
+--- a/crates/metal2vulkan-runtime/src/render_target.rs
++++ b/crates/metal2vulkan-runtime/src/render_target.rs
+@@ -300,6 +300,7 @@
+ 
+ /// One attachment's operations: of its color or depth aspect, then of its stencil aspect.
+ #[derive(Clone, Copy)]
++#[derive(Hash, PartialEq, Eq)]
+ struct Ops {
+     load: vk::AttachmentLoadOp,
+     store: vk::AttachmentStoreOp,
+@@ -493,14 +494,33 @@
+     }
+ }
+ 
+-/// A `VkFramebuffer` the runtime made, destroyed with its last holder.
++/// A `VkFramebuffer` the runtime made, destroyed with its last holder, or kept by its device.
+ pub(super) struct FramebufferObject {
+     device: Device,
+     pub(super) raw: vk::Framebuffer,
++    owner: Owner,
++}
++
++impl FramebufferObject {
++    fn kept(device: &Device, raw: vk::Framebuffer) -> FramebufferObject {
++        FramebufferObject {
++            device: device.clone(),
++            raw,
++            owner: Owner::Device,
++        }
++    }
++
++    fn into_kept(mut self) -> vk::Framebuffer {
++        self.owner = Owner::Device;
++        self.raw
++    }
+ }
+ 
+ impl Drop for FramebufferObject {
+     fn drop(&mut self) {
++        if self.owner == Owner::Device {
++            return;
++        }
+         // As for `RenderPassObject`.
+         let Some(_busy) = exit_guard::enter() else {
+             return;
+@@ -649,15 +669,63 @@
+ /// The most shapes whose compatible pass a device keeps (the module docs): far more than a
+ /// program's passes take, which a few formats and sample counts make.
+ const KEPT_SHAPES: usize = 64;
+-
+-/// The compatible passes a device keeps, by shape ([`shared_compatible_pass`]).
++const KEPT_FINAL_PASSES: usize = 256;
++const KEPT_FRAMEBUFFERS: usize = 256;
++
++#[derive(Hash, PartialEq, Eq)]
++struct FinalPassKey {
++    shape: PassShape,
++    colors: Vec<Ops>,
++    depth_stencil: Option<Ops>,
++    resolves: Vec<Ops>,
++    depth_stencil_resolve: Option<Ops>,
++    resolving: bool,
++}
++
++#[derive(Hash, PartialEq, Eq)]
++struct FramebufferKey {
++    pass: vk::RenderPass,
++    attachments: Vec<vk::ImageView>,
++    extent: [u32; 2],
++    layers: u32,
++}
++
++/// The compatible passes, final render passes, and framebuffers a device keeps.
+ #[derive(Default)]
+-pub(super) struct KeptCompatible(HashMap<PassShape, vk::RenderPass>);
++pub(super) struct KeptCompatible {
++    passes: HashMap<PassShape, vk::RenderPass>,
++    final_passes: HashMap<FinalPassKey, vk::RenderPass>,
++    framebuffers: HashMap<FramebufferKey, vk::Framebuffer>,
++}
+ 
+ impl KeptCompatible {
+-    /// Destroy every kept pass; the device is idle, and is destroyed next.
++    /// Destroy cached framebuffers that reference any view in `views` (called from `ImageObjects::drop`,
++    /// when no pending command buffer uses those views).
++    pub(super) fn evict_framebuffers(&mut self, views: &[vk::ImageView], raw: &ash::Device) {
++        if views.is_empty() || self.framebuffers.is_empty() {
++            return;
++        }
++        self.framebuffers.retain(|key, &mut fb| {
++            let dead = key.attachments.iter().any(|v| views.contains(v));
++            if dead {
++                // SAFETY: caller drops ImageObjects only after all pending CBs using its views finished.
++                unsafe { release::object(raw, fb) };
++            }
++            !dead
++        });
++    }
++
++    /// Destroy every kept pass and framebuffer; the device is idle, and is destroyed next.
+     pub(super) fn destroy(&self, raw: &ash::Device) {
+-        for &pass in self.0.values() {
++        for &fb in self.framebuffers.values() {
++            // SAFETY: the device is idle, so no pending command uses the framebuffer.
++            unsafe { release::object(raw, fb) };
++        }
++        for &pass in self.final_passes.values() {
++            // SAFETY: the device is idle, so no pending command uses the pass.
++            unsafe { release::object(raw, pass) };
++        }
++        for &pass in self.passes.values() {
+             // SAFETY: the device is idle, so no pending command uses the pass, and a pipeline
+             // made with it does not keep it.
+             unsafe { release::object(raw, pass) };
+@@ -672,16 +740,18 @@
+     shape: &PassShape,
+ ) -> Result<Arc<RenderPassObject>, Error> {
+     let kept = &device.shared().compatible_passes;
+-    if let Some(&raw) = lock(kept).0.get(shape) {
++    if let Some(&raw) = lock(kept).passes.get(shape) {
+         return Ok(Arc::new(RenderPassObject::kept(device, raw)));
+     }
+     let pass = compatible_pass(device, shape)?;
+     let mut passes = lock(kept);
+     // Another encoder's may have come first; a kept pass (without attachments) is kept already.
+-    if pass.owner == Owner::Holders && passes.0.len() < KEPT_SHAPES && !passes.0.contains_key(shape)
++    if pass.owner == Owner::Holders
++        && passes.passes.len() < KEPT_SHAPES
++        && !passes.passes.contains_key(shape)
+     {
+         let raw = pass.into_kept();
+-        passes.0.insert(shape.clone(), raw);
++        passes.passes.insert(shape.clone(), raw);
+         return Ok(Arc::new(RenderPassObject::kept(device, raw)));
+     }
+     Ok(Arc::new(pass))
+@@ -742,15 +812,38 @@
+             .filter(|c| subpass_resolve(c.as_ref()).is_some())
+             .count()
+     ];
+-    create(
++    let ds_resolve = subpass_step(layout).map(step_ops);
++    let key = FinalPassKey {
++        shape: shape.clone(),
++        colors,
++        depth_stencil,
++        resolves,
++        depth_stencil_resolve: ds_resolve,
++        resolving: at.last,
++    };
++    let kept = &device.shared().compatible_passes;
++    if let Some(&raw) = lock(kept).final_passes.get(&key) {
++        return Ok(RenderPassObject::kept(device, raw));
++    }
++    let pass = create(
+         device,
+-        shape,
+-        &colors,
+-        depth_stencil,
+-        &resolves,
+-        subpass_step(layout).map(step_ops),
+-        at.last,
+-    )
++        &key.shape,
++        &key.colors,
++        key.depth_stencil,
++        &key.resolves,
++        key.depth_stencil_resolve,
++        key.resolving,
++    )?;
++    let mut cache = lock(kept);
++    if pass.owner == Owner::Holders
++        && cache.final_passes.len() < KEPT_FINAL_PASSES
++        && !cache.final_passes.contains_key(&key)
++    {
++        let raw = pass.into_kept();
++        cache.final_passes.insert(key, raw);
++        return Ok(RenderPassObject::kept(device, raw));
++    }
++    Ok(pass)
+ }
+ 
+ /// The operations of color attachment `color` in an instance at `at`, the sample planes'
+@@ -1435,6 +1528,34 @@
+         .width(width)
+         .height(height)
+         .layers(layers);
++    if !attachments.is_empty() {
++        let key = FramebufferKey {
++            pass: pass.raw,
++            attachments: attachments.to_vec(),
++            extent: [width, height],
++            layers,
++        };
++        let kept = &device.shared().compatible_passes;
++        if let Some(&fb) = lock(kept).framebuffers.get(&key) {
++            return Ok(FramebufferObject::kept(device, fb));
++        }
++        // SAFETY: `info` and its views are live for the call; each view is of one level and of the
++        // layers the instance renders, inside the pass's (checked by the callers), at least `extent`
++        // large; a multiview pass's framebuffer has one layer, and each view holds every view.
++        let raw = unsafe { crate::creation::framebuffer(device.shared().vk(), &info) }?;
++        let obj = FramebufferObject {
++            device: device.clone(),
++            raw,
++            owner: Owner::Holders,
++        };
++        let mut cache = lock(kept);
++        if cache.framebuffers.len() < KEPT_FRAMEBUFFERS && !cache.framebuffers.contains_key(&key) {
++            let fb = obj.into_kept();
++            cache.framebuffers.insert(key, fb);
++            return Ok(FramebufferObject::kept(device, fb));
++        }
++        return Ok(obj);
++    }
+     // SAFETY: `info` and its views are live for the call; each view is of one level and of the
+     // layers the instance renders, inside the pass's (checked by the callers), at least `extent`
+     // large; a multiview pass's framebuffer has one layer, and each view holds every view.
+@@ -1442,6 +1563,7 @@
+     Ok(FramebufferObject {
+         device: device.clone(),
+         raw,
++        owner: Owner::Holders,
+     })
+ }
+ 
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -591,6 +591,9 @@
+             return;
+         };
+         let raw = self.device.shared().vk();
++        if !self.views.is_empty() {
++            lock(&self.device.shared().compatible_passes).evict_framebuffers(&self.views, raw);
++        }
+         // SAFETY: no pending command buffer uses them: one that used the image before it was
+         // swapped out holds the pages that keep them until it completed, and a new image no
+         // command has used yet.
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3699,7 +3699,8 @@
+         }
+         let clears = Clears::plan(&clears)?;
+         let bounded = tiles.as_ref().map(|tiles| (&dont_care, tiles));
+-        let fast_clear = std::env::var("SPES_FAST_CLEAR").as_deref() == Ok("1");
++        static SPES_FAST_CLEAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let fast_clear = *SPES_FAST_CLEAR.get_or_init(|| std::env::var("SPES_FAST_CLEAR").as_deref() == Ok("1"));
+         let reach_clears = if fast_clear && left_out.is_empty() {
+             None
+         } else {
