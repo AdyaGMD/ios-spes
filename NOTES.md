@@ -1,11 +1,11 @@
 # START HERE: handoff to the next agent, 2027-01-01 (12:10)
 
-Phone: root **b66-insta-paths** (rollback: `tools/spes-root-sync.py rollback research/spes-b66-insta-paths --write`), booted on
+Phone: root **b67-insta-metal** (rollback: `tools/spes-root-sync.py rollback research/spes-b67-insta-metal --write`), booted on
 `shim/out/spes-ios-graphics-all71play.img` (kernel `0196`, CI `53130791810`, commit `db1f862`, **NO `spesauto=`** — stays on while the user
-logs in to Instagram). Full resolution only (`1125x2436`: lowering it is "cheating" to the user). Target 17 ms a frame.
+tests Instagram). Full resolution only (`1125x2436`: lowering it is "cheating" to the user). Target 17 ms a frame.
 
 Observed (2027-01-01 session):
-- **INSTAGRAM WORKS (goal 5 — login screen rendered, user logging in):**
+- **INSTAGRAM (goal 5 — login worked, post-login crash fixed via Metal clients, testing now):**
   - First blocker (`b65-insta`): all 14 Mach-O binaries in `/Applications/Instagram.app` (`Instagram`, `FBSharedFramework`, `GoogleCast`,
     `SpotifyiOS`, `libavcodec`, `libavutil`, `CydiaSubstrate` + `Libraries/*` + `Commands/cynject`, `IGFormat.dylib`, `Sideload Keychain Fix.dylib`)
     were mode `0644` (no execute bit), unlike `GeometryJump`/`SpesVideo` (`0755`). After `chmod 755`, Instagram executed and crashed in `dyld`:
@@ -17,7 +17,11 @@ Observed (2027-01-01 session):
     to `/Applications/Instagram.app/Frameworks/...` with `install_name_tool`, kept `0755`, re-signed inside-out with ad-hoc signatures and
     `research/batch14/instagram.entitlements` (`codesign -v` OK). Result (`spes-ios-graphics-all71-b66-insta-20270101-120642.txt`,
     `research/loop/shots-all71-b66-insta.png`): `exec Instagram`, **0 crashes**, dark and light login screens + keyboard rendered cleanly.
-    No `not listed` Metal line for Instagram during login. Note: `b66-insta-paths` still has `dev.spes.appopen` launching `com.burbn.instagram` at `spesrun 75`.
+  - Post-login crash (`spes-ios-graphics-all71play-b66-insta-20270101-121401.txt`, `Instagram-2027-01-01-041242.000.ips` and `041240.ips`):
+    user logged in and Instagram hit `EXC_BREAKPOINT` / `SIGTRAP` (`brk #0x1`) at `FBSharedFramework +0x61bce4` right after
+    `igl::metal::HWDevice::queryDevices(...)` (`+0x61bb9c`) returned an empty list; `metal.log` logged `NMTL[284/398 Instagram]: not listed ...: no Metal device`.
+  - Fix (`b67-insta-metal`): added `Instagram` to `/private/var/db/negronimetal/clients` (mode `644`). Booted on `all71play.img`; awaiting user test.
+    Note: `b67-insta-metal` still has `dev.spes.appopen` launching `com.burbn.instagram` at `spesrun 75`.
 - **APP SWITCHER (goal 3 — parked by user request after ruling out frontend shortcuts and UBWC):**
   - `b61-nosmall` (`SPES_SMALL_CUBE=0`, `all69` + `all71`): Today View rose 15–17 -> 26 ms; `metal.log` showed `small colour tables 0, not 865`.
     User opened apps and saw the app switcher was still broken (`shots-all71-b61-nosmall.png` frame 5 showed Settings crisp on the right, dark card on left).
