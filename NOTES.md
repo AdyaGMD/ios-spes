@@ -1,4 +1,24 @@
-# START HERE: handoff to the next agent, 2027-01-01 (15:20)
+# START HERE: handoff to the next agent, 2027-01-01 (15:26)
+
+Phone: root **b84-ubwc-auto** (rollback: `tools/spes-root-sync.py rollback research/spes-b84-ubwc-auto --write`), in OrangeFox
+recovery (`ro.product.device` == `spes`), running **`shim/out/spes-ios-graphics-all72.img`** (kernel `0197` `trust-surface-seed`, `spesubwc=1`, `spesauto=140`).
+Focus: **speed** (video playback + whole-iOS GPU work) in **hands-free** loops; visual fixes and right-side volume slider parked/dropped.
+Full resolution only (`1125x2436`: lowering it is "cheating" to the user). Target 17 ms a frame.
+
+Observed (2027-01-01 speed run `b84`, logs in `research/loop/` and `research/loop/peek/peek-b84/`):
+- **UBWC counters (`b83` vs `b82` Home Screen #17/#18)**:
+  - `rb-stall-ccu`: **`217.2 -> 38.1 M` (5.7× lower!)**
+  - `rb-stall-cwrite`: **`128.8 -> 9.9 M` (13× lower!)**
+  - `uche-mem-latency`: **`15,572 -> 5,855 M` (2.66× lower!)**
+  - `uche-read-tp`: **`93.0 -> 30.1 M` (3.1× lower!)**, `uche-stall`: **`57.5 -> 18.2 M` (3.2× lower!)**
+  - `b83` did **22% more submissions** (`149 -> 182`) and **+32% blended** (`1,427 -> 1,890 M`) yet finished faster (`17.32 -> 15.23 ms`).
+- **`b84-ubwc-auto`** (`all72.img`, `TU_DEBUG=noconform` — UBWC ON + `0003` per-pass GMEM/sysmem autotune):
+  - `0003` sent steady-state Home Screen passes to `sysmem` (`gmem=0` in `#12..#18`, `gmem=540` during switcher):
+    **`16.35 ms` GPU mean (`15.15–17.33 ms`)**, `28.1 fps`, `1-vsync 30.4%` (`343/1,128` frames).
+  - **Video (`AVPlayer` 720p + `WKWebView` 360p)**: **`276 f / 5008 ms (55.1 fps)`, `255/276` (92.4%) 1-vsync**, `WKWebView` **`0/241` dropped for 12 s**, **`23/412 (5.6%)` total**; `stale 0`; `shots-all72-b84.png` crisp RGB on both players.
+  - Next: **`b85-ubwc-gmem`** (force GMEM with UBWC via `TU_SPES_TUNE` to measure `ccu-`/`tp-l1-miss`/`GPU ms` vs `sysmem`).
+
+# Previous handoff, 2027-01-01 (15:20)
 
 Phone: root **b83-ubwc-sysmem** (rollback: `tools/spes-root-sync.py rollback research/spes-b83-ubwc-sysmem --write`), in OrangeFox
 recovery (`ro.product.device` == `spes`), running **`shim/out/spes-ios-graphics-all72.img`** (kernel `0197` `trust-surface-seed`, `spesubwc=1`, `spesauto=140`).
