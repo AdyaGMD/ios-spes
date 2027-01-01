@@ -140,9 +140,17 @@ Observed (2027-01-01 speed runs `b93`–`b111`, logs in `research/loop/` and pee
   - **8 consecutive 5 s windows at `293–301 f/5 s` (`58.6–60.0 fps`!)**: **`301` (`301` `1v`, `0` `2v`, `0` `3v`, `0` `4v`!), `298` (`297` `1v`), `296` (`294` `1v`), `301` (`301` `1v`, `0` `2v`, `0` `3v`, `0` `4v`!), `293` (`288` `1v`), `296` (`294` `1v`), `296` (`293` `1v`), `297` (`295` `1v`)**; `polls busy 876–944`, `drawn while shown 1–20`.
   - **`TR block 1`: `34 f in 33 v` (`0` skips!)**: `f-v: 0.0..0.1 ms`, **`n-v p50 = 2.4 ms`, `e-v p50 = 4.0 ms`, `g-v p50 = 8.8 ms` (`7.9 ms` spare headroom before `v_next`!)**, `GD` submits cleanly at `v + 9.8..11.2 ms` right after `BB` with zero overlap!
   - **EXACT root cause of intermittent `fills held = 0` (`b100`, `b106`, `b109b`, `b121`, `b125`) solved 100%**: `b125` logged **`a2z = 0`, `h0 = 0`, `noinst = 0`, `nobox = 860 (+0)`, `fills held = 399 (+0)`** yet ran `3d-px = 3,798 M` (`GPU 4.87 ms`, `sp-stall-rb 1,497 M`). Because `spesWall:` pushes GD's `PBGRAXm_A2Xhf` (draw 0) into `_held` when it matches `_wallGoal[0]`, then draw 1 (`PBGRAXm_TimgA2Xhf_Ixrg`) misses `_wallGoal[1]` and calls **`spesWallBreak`**, which calls `spesIssue` directly — **bypassing `spesHold` completely!**
+- **`b126-gd-wallfix-snap10`** (`all78-snap10.img` = `kernel 0201`, `spessnap_ms=10`, **`frontend/0020-spes-wallbreak-hold.patch`**, `NegroniMetal` `0a8fb59d...`, `shots-all78-b126-gd-wallfix-snap10.png` crisp — tiles 6–8 opened GD's brown Scores overlay):
+  - **`frontend/0020` verified 100%**: `fills held 2,656 → 5,656 (+3,000)`, `hidden 2,494 → 5,494 (+3,000)`, `loadskip 1,193 → 2,693 (+1,500)`, `sp-stall-rb 238 M`, `a2z = 0`, `h0 = 0`, `nobox = 861 (+0)`, `noinst = 0`.
+  - Early GD menu windows (`tiles 1–5`, `GPU 3.76–3.88 ms`, `3d-px 1,987–1,995 M`, `blended 4,469–4,510 M`): `231–240 f/5 s` (`171–181` `1v`, `48–58` `2v`, `1–11` `3v`, `busy 246–297`, `dws 133–171`). Scores overlay (`tiles 6–8`, `GPU 4.85 ms`, `blended 11,183 M`): `235–239 f/5 s`.
+  - **9/9 (`100%`) GRAND UNIFIED `TR` PHASE LAW FOUND across `b110`, `b110b`, `b112b`, `b115`, `b120`, `b121`, `b122`, `b125`, `b126`**:
+    $$\text{BB\_n} \equiv \text{GD\_s} - 7\text{ ms} \pmod{16.67\text{ ms}}$$
+    - `GD_s ∈ [0, 3 ms]` (`b121` `1.6`, `b126` `1.2`, `b122 b0` `0.7`) → `BB_n = 11–13 ms` → `BB_g` misses `v_next` → `235–251 f/5 s`.
+    - `GD_s = 15.5–16.2 ms` (`b110b`, `b115`, `b122 b1`) → `BB_n = 8.0–9.9 ms` → `256–279 f/5 s` (`b122 b1` `34/33` locked).
+    - **`GD_s = 10.1 ms` + `spessnap_ms=10` (`b125`) → `BB_n = 2.4–5.5 ms`, `BB_g = 8.8 ms` (`7.9 ms` headroom!), `busy = 929`, `dws = 1` → `301/301` (`60.0 fps`, `0` `2v`/`3v`/`4v`) twice, 8 straight windows at `293–301 f/5 s`!**
 - **Next**:
-  1. Fix `spesWallBreak` (`frontend/0020-spes-wallbreak-hold.patch`) so held draws pass through `spesHold` (eliminating the `~25–33%` boot regression from `3.64 → 4.87 ms` GPU!).
-  2. Re-test GD (`b126-gd-wallfix-snap10`) to confirm **locked `300/300` (`60.0 fps`) with `fills held` active (`3.64 ms` GPU -> `~9 ms` headroom!)**.
+  1. Build **`kernel 0202`** (`xnu/patches/0202-spes-game-submit-phase.patch`): `spesphase_ms` (default `0`; aligns steady 60 Hz non-`backboardd` submits to `v + spesphase_ms` so every boot hits `b125`'s `GD_s = 10 ms` sweet spot!) + widen `0201` snap ceiling `16.667 → 20 ms` (catches `v_dt > 16.67 ms` jitter like `b122`'s `f246@249.2`).
+  2. Test `all79` (`kernel 0202`, `spessnap_ms=12`, `spesphase_ms=10`) with `b126` (`frontend/0020`, `3.76 ms` GPU -> `~9 ms` headroom!) to verify deterministic `300/300` (`60.0 fps`) GD across boots.
   3. On Home/Library: `rp5` (`13.44 ms`, `12.4 ms` GPU) and App Switcher `rp1 dr8` (`15.68 ms`, `293–296 f/5 s`) are already `<16.67 ms`; `rp6`/`rp12` (`21.96–22.38 ms`) are `97.5%` shader ALU.
 
 # Previous handoff, 2027-01-01 (16:45)

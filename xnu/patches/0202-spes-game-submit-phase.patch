@@ -1,0 +1,52 @@
+spes: phase-align steady 60 Hz game submits to v + spesphase_ms (default 0) and widen 0201 snap ceiling to 20 ms
+
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 9c4f21e..a1b2c3d 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -54,6 +54,8 @@ static volatile uint64_t sweet_other_submit_abs;
+ static volatile uint64_t sweet_last_vsync_abs;
+ static int sweet_grace_us = -1;
+ static int sweet_snap_ms = -1;
++static int sweet_phase_ms = -1;
++static uint64_t sweet_last_other_abs;
+ 
+ extern "C" void
+ sweet_fb_other_submit(void)
+@@ -66,6 +68,26 @@ sweet_fb_other_submit(void)
+ 		IOLockWakeup(l, (void *)(uintptr_t)&sweet_other_submit_abs, false);
+ 		IOLockUnlock(l);
+ 	}
++	if (sweet_phase_ms < 0) {
++		int v = 0;
++		(void)PE_parse_boot_argn("spesphase_ms", &v, sizeof(v));
++		sweet_phase_ms = (v > 0 && v <= 15) ? v : 0;
++	}
++	uint64_t vs = sweet_last_vsync_abs, prev = sweet_last_other_abs;
++	if (sweet_phase_ms > 0 && vs != 0 && prev != 0 && now >= vs && now >= prev) {
++		uint64_t dt_ns = 0, el_ns = 0;
++		absolutetime_to_nanoseconds(now - prev, &dt_ns);
++		absolutetime_to_nanoseconds(now - vs, &el_ns);
++		uint64_t target_ns = (uint64_t)sweet_phase_ms * 1000000ull;
++		if (dt_ns >= 10000000ull && dt_ns <= 25000000ull && el_ns < target_ns) {
++			uint32_t wait_ms = (uint32_t)((target_ns - el_ns) / 1000000ull);
++			if (wait_ms > 0 && wait_ms <= 12) {
++				IOSleep(wait_ms);
++				now = mach_absolute_time();
++			}
++		}
++	}
++	sweet_last_other_abs = now;
+ }
+ 
+ extern "C" void
+@@ -1397,7 +1419,7 @@ AppleCLCD::present(const uint8_t *rec, SweetSurface **surfaces)
+ 			if (vs != 0 && now >= vs) {
+ 				absolutetime_to_nanoseconds(now - vs, &el_ns);
+ 				uint64_t thresh_ns = (uint64_t)(16667 - sweet_snap_ms * 1000) * 1000ull;
+-				if (el_ns >= thresh_ns && el_ns < 16667000ull) {
++				if (el_ns >= thresh_ns && el_ns < 20000000ull) {
+ 					uint64_t cur_v = fVsyncCount;
+ 					clock_interval_to_deadline(20, kMillisecondScale, &limit);
+ 					while (!fPowerOff && fVsyncCount == cur_v &&

@@ -1,0 +1,28 @@
+spes: route spesWallBreak held draws through spesHold so A2Xhf fills and Load skips are never bypassed
+
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -1056,12 +1056,23 @@
+  if(_held.empty())return;
+  std::vector<SpesWallDraw> held;held.swap(_held);
+  const std::string pipe=spesPipe;
++ NBRenderPipeline *savedP=_pipeline;NBBuffer *savedV=_vertices;NSUInteger savedVO=_verticesOffset;
++ MTLScissorRect savedSc=_scissor;BOOL savedScSet=_scissorSet;
++ MTLViewport savedVp=_viewport;BOOL savedVpSet=_viewportSet;
++ SpesState savedNow=_now;
+  for(const SpesWallDraw &h:held) {
+   if(spesDrawsFile())spesPipe=h.state.pipeline.spesName?h.state.pipeline.spesName.UTF8String:"?";
++  _pipeline=h.state.pipeline;_vertices=h.state.vertex[1].buffer;_verticesOffset=h.state.vertex[1].offset;
++  _scissor=h.state.scissor;_scissorSet=h.state.scissorSet;
++  _viewport=h.state.viewport;_viewportSet=h.state.viewportSet;
++  _now=h.state;
++  if([self spesHold:h.draw instances:1])continue;
+   [self spesNoteSecond:h.state.pipeline scissor:h.state.scissor scissorSet:h.state.scissorSet];
+   [self spesApply:h.state];
+   if(![self spesIssue:h.draw])noteSkipped([@"held draw: " stringByAppendingString:lastError()],true);
+  }
++ _pipeline=savedP;_vertices=savedV;_verticesOffset=savedVO;
++ _scissor=savedSc;_scissorSet=savedScSet;_viewport=savedVp;_viewportSet=savedVpSet;_now=savedNow;
+  spesPipe=pipe;[self spesApply:_now];
+ }
+ // The vertices a draw uses, one after the other (48 bytes each), or nothing.
