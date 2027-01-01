@@ -1,0 +1,51 @@
+Open the app switcher during spesauto and capture two settled pictures (switcher, switcher2)
+
+diff --git a/bsd/dev/spes_autotest.c b/bsd/dev/spes_autotest.c
+index 808467c..845f29b 100644
+--- a/bsd/dev/spes_autotest.c
++++ b/bsd/dev/spes_autotest.c
+@@ -194,6 +194,25 @@ auto_swipe(int x0, int y0, int x1, int y1, int ms)
+ 	sweet_hid_touch(0, 0, x1, y1);
+ }
+ 
++/* One finger from (x0,y0) to (x1,y1) in ms, held at (x1,y1) for hold_ms (opens the app switcher). */
++static void
++auto_swipe_hold(int x0, int y0, int x1, int y1, int ms, int hold_ms)
++{
++	int n = ms / 8;
++	int h = hold_ms / 8;
++	sweet_hid_touch(0, 1, x0, y0);
++	for (int i = 1; i <= n; i++) {
++		auto_sleep(8);
++		sweet_hid_touch(0, 1, x0 + (x1 - x0) * i / n, y0 + (y1 - y0) * i / n);
++	}
++	for (int i = 0; i < h; i++) {
++		auto_sleep(8);
++		sweet_hid_touch(0, 1, x1, y1);
++	}
++	auto_sleep(8);
++	sweet_hid_touch(0, 0, x1, y1);
++}
++
+ static void
+ auto_until(uint32_t t)
+ {
+@@ -265,6 +284,18 @@ auto_thread(__unused void *arg, __unused wait_result_t wr)
+ 			auto_swipe(180, 1300, 900, 1300, 160);
+ 			auto_sleep(600);
+ 			flicks += 2;
++			/* 0196: open the app switcher by hand-style swipe-up-and-hold, twice, settled */
++			if (flicks == 4) {
++				printf("SPES AUTO: phase switcher %u\n", auto_uptime());
++				auto_swipe_hold(540, 2390, 540, 1450, 320, 650);
++				auto_sleep(1400);
++				sweet_fb_thumbnail("switcher");
++				auto_sleep(1500);
++				sweet_fb_thumbnail("switcher2");
++				auto_swipe(540, 2390, 540, 900, 200);
++				auto_sleep(800);
++				printf("SPES AUTO: phase flick %u\n", auto_uptime());
++			}
+ 			/* every 12 s: what an application opened meanwhile looks like */
+ 			if (flicks % 16 == 0) {
+ 				char tag[16];
