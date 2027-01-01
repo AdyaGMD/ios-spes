@@ -1,4 +1,4 @@
-spes: compressed twins of big unchanging pictures for CoreAnimation to sample; SpringBoard's snapshot surfaces are logged.
+spes: compressed twins of big unchanging pictures for CoreAnimation to sample; surfaces of any row length, drawable (black App Library).
 
 --- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
 +++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
@@ -34,7 +34,22 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; S
   const uint64_t region[6]={r.origin.x,r.origin.y,r.origin.z,r.size.width,r.size.height,r.size.depth};
   const uint64_t length=(r.size.depth>1?image*(r.size.depth-1):0)+row*r.size.height;
   if(!nmb_texture_replace(_handle,region,level,slice,bytes,row,image,length))NBLOG(@"native-metal: replaceRegion refused: %@",lastError());
-@@ -350,7 +360,9 @@
+@@ -339,7 +349,13 @@
+  // metal2vulkan is told by a row length no surface has (m2v/0004); the texture still reports the surface's own.
+  const bool packed=surface && d.width==1125 && d.height==2436 && row==4608 && buffer.surfaceOwner && IOSurfaceGetAllocSize(buffer.surfaceOwner)==12320768;
+  NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
+- NmbTexture *handle=nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,packed?5056:row,surface);
++ NmbTexture *handle=nullptr;
++ // spes: CoreAnimation draws a snapshot into a surface's texture it asked with ShaderRead alone; Apple's driver does not mind (davinci).
++ if(surface && d.usage==MTLTextureUsageShaderRead && d.pixelFormat==MTLPixelFormatBGRA8Unorm) {
++  NmbTextureDescriptor drawn=descriptor;drawn.usage|=MTLTextureUsageRenderTarget;
++  handle=nmb_texture_new_on_buffer(buffer.handle,&drawn,offset,packed?5056:row,surface);
++ }
++ if(!handle)handle=nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,packed?5056:row,surface);
+  if(surface && d.width==1125 && d.height==2436) {   // spes: is the kernel's mark of a compressed screen (0190) seen here?
+   static std::atomic<unsigned> told{0};
+   if(told++<12)NBLOG(@"native-metal: screen-sized surface rows %lu%s usage %lu: %s",(unsigned long)row,packed?" compressed":"",(unsigned long)d.usage,handle?"made":"refused");
+@@ -350,14 +366,18 @@
  }
  @implementation NBBuffer (Textures)
  - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row {
@@ -45,7 +60,17 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; S
  }
  - (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)row bytesPerImage:(NSUInteger)image {
   NmbTextureDescriptor descriptor;if(!textureDescriptor(d,&descriptor))return nil;
-@@ -655,7 +667,75 @@
+  NmbTexture *handle=nmb_texture_new_linear(self.handle,&descriptor,offset,row,image);
+  if(!handle){NBLOG(@"native-metal: linear texture refused: %@",lastError());return nil;}
+  NBTexture *texture=[NBTexture new];texture.handle=handle;nmb_texture_describe(handle,&descriptor);texture.descriptor=descriptor;
+- texture.buffer=self;texture.offset=offset;texture.rowBytes=row;return (id<MTLTexture>)texture;
++ texture.buffer=self;texture.offset=offset;texture.rowBytes=row;
++ texture.spesImage=d.usage==MTLTextureUsageShaderRead && d.textureType==MTLTextureType2D && d.mipmapLevelCount==1;   // spes: see spesTwinFor
++ return (id<MTLTexture>)texture;
+ }
+ @end
+ 
+@@ -655,7 +675,75 @@
     buffer.wrapped,(unsigned long)nmb_buffer_length(buffer.handle),commandBuffer.label);
    return;
   }
@@ -121,7 +146,7 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; S
  @implementation NBEncoder
  - (void)dealloc {if(_handle)nmb_encoder_discard(_handle);}
  - (bool)check:(bool)ok what:(const char *)what {
-@@ -696,6 +776,10 @@
+@@ -696,6 +784,10 @@
  - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
   if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
   if(texture)[_commandBuffer.resourceOwners addObject:texture];
@@ -132,7 +157,7 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; S
   if(texture && [(NBTexture *)texture surface])[_commandBuffer.surfaces addObject:texture];
   if(texture && (texture.usage&MTLTextureUsageShaderWrite))[_commandBuffer wroteTexture:texture];   // NegroniMetal: may be written
   [self check:nmb_encoder_set_texture(_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"];
-@@ -1124,6 +1208,7 @@
+@@ -1124,6 +1216,7 @@
  - (uint64_t)protectionOptions {return 0;}
  - (void)setProtectionOptions:(uint64_t)options {if(options)[self refuse:[NSString stringWithFormat:@"protection options 0x%llx",options]];}
  - (void)wroteTexture:(id)texture {
@@ -140,7 +165,26 @@ spes: compressed twins of big unchanging pictures for CoreAnimation to sample; S
   IOSurfaceRef surface=[texture isKindOfClass:[NBTexture class]]?[(NBTexture *)texture surface]:nullptr;
   if(surface)[_writtenSurfaces addObject:(__bridge id)surface];
  }
-@@ -1881,7 +1966,7 @@
+@@ -1786,6 +1879,18 @@
+ struct NBTargetDeviceArch {uint64_t arch;uint32_t subtype;const char *name;};
+ static NBTargetDeviceArch gTargetDeviceInfo={0,0,"NegroniMetal"};
+ @implementation NBDeviceMethods
++// spes: the row alignment of IOSurfaces. QuartzCore refuses a surface whose rows are not a multiple of it, silently. SpringBoard makes its
++// snapshots with 4512-byte rows (CoreGraphics' 32): with the base class's answer the picture behind the settled App Library was never drawn
++// (black). Rows the GPU cannot take in place go through metal2vulkan's copies, so 16, QuartzCore's own least, is true here.
++// Found with the davinci port's notes on the same surface (HakiosMetalCA.m).
++- (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes {
++ static std::atomic<unsigned> told{0};
++ if(!told++)if(Class base=objc_getClass("_MTLDevice")) {
++  const SEL sel=sel_registerName("iosurfaceReadOnlyTextureAlignmentBytes");
++  NBLOG(@"native-metal: surface row alignment 16, the base class says %lu",(unsigned long)((NSUInteger(*)(id,SEL))class_getMethodImplementation(base,sel))(self,sel));
++ }
++ return 16;
++}
+ - (NSString *)name {return gName;}
+ - (const void *)targetDeviceInfo {return &gTargetDeviceInfo;}
+ // NegroniMetal: _MTLDevice has neither on 20H392 [V Metal.classdump], so each was an unrecognised selector; without them every CIContext
+@@ -1881,7 +1986,7 @@
   if(!row || row*d.height>length){NBLOG(@"native-metal: newTextureWithBytesNoCopy: %lux%lu fmt %lu does not fit %lu bytes",(unsigned long)d.width,(unsigned long)d.height,(unsigned long)d.pixelFormat,(unsigned long)length);return nil;}
   id<MTLBuffer> buffer=[(id<MTLDevice>)self newBufferWithBytesNoCopy:bytes length:(length+page-1)&~(page-1) options:MTLResourceStorageModeShared deallocator:deallocator];
   if(!buffer)return nil;

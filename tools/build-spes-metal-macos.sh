@@ -58,10 +58,21 @@ for p in "$root"/userland/metal-patches/m2v/*.patch; do
   echo "m2v: spes $(basename "$p")"
 done
 # The same for the frontend, its bridge and the plug-in (paths from research/metal-build/src)
-for p in "$root"/userland/metal-patches/frontend/*.patch; do
-  if patch -p1 -R --dry-run -s -f -d "$b/src" < "$p" >/dev/null 2>&1; then continue; fi
-  patch -p1 -s --batch --no-backup-if-mismatch -d "$b/src" < "$p"
-  echo "frontend: spes $(basename "$p")"
+# A later patch may change an earlier one's lines, so what is there is found by taking the stack off a copy from its top: the longest run of
+# patches from the first that comes off cleanly is in the sources, the rest is added. A source that fits none of that stops the build.
+fp=("$root"/userland/metal-patches/frontend/*.patch); n=${#fp[@]}
+while [ "$n" -gt 0 ]; do
+  t="$(mktemp -d "$b/stack.XXXXXX")"; ok=1
+  sed -n 's|^+++ b/||p' "${fp[@]}" | sort -u | while read -r f; do mkdir -p "$t/$(dirname "$f")"; cp "$b/src/$f" "$t/$f"; done
+  for ((k = n - 1; k >= 0; k--)); do
+    patch -p1 -R -s -f --no-backup-if-mismatch -d "$t" < "${fp[$k]}" >/dev/null 2>&1 || { ok=0; break; }
+  done
+  rm -rf "$t"; [ "$ok" = 1 ] && break
+  n=$((n - 1))
+done
+for ((k = n; k < ${#fp[@]}; k++)); do
+  patch -p1 -s --batch --no-backup-if-mismatch -d "$b/src" < "${fp[$k]}"
+  echo "frontend: spes $(basename "${fp[$k]}")"
 done
 # the bridge: a static library over metal2vulkan (iOSPlus10 scripts/metal/build-bridge.sh)
 br="$fs/phone/metal2/bridge"; mkdir -p "$b/bridge"
