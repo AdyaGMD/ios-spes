@@ -1,0 +1,46 @@
+Tell who opens a screen-sized surface by port; the display pipe's compression errors since the last line, not since boot.
+
+SpringBoard's snapshot behind the settled App Library (1125x2436, 4512-byte rows) is never drawn into by the compositor:
+the log now tells whether backboardd opens it. SSPP_UBWC_ERROR_STATUS is cleared (bit 31, as SDE does) when the pipe turns
+to a compressed surface and after each line, so a value means errors in those frames.
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 23bb639..b88a63f 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1592,6 +1592,7 @@ AppleCLCD::compressed(bool on)
+ 	fVig0[SWEET_SSPP_OP_MODE / 4] = fPlain[7] | 1u;         /* BWC_EN */
+ 	fVig0[SWEET_SSPP_FETCH_CONFIG / 4] = 0x87u | (1u << 18);
+ 	fVig0[SWEET_SSPP_UBWC_STATIC / 4] = stat;
++	fVig0[SWEET_SSPP_UBWC_ERROR / 4] = 1u << 31;
+ 	static bool told;
+ 	if (!told) {
+ 		told = true;
+@@ -1656,6 +1657,7 @@ AppleCLCD::directPresent(const uint8_t *rec, SweetSurface **surfaces)
+ 		if (++fDirectFrames <= 4 || (fDirectFrames % 600) == 0) {
+ 			IOLog("SWEET FB: compressed frame %u shown from surface %u (%u copied so far), pipe errors %#x\n",
+ 			    fDirectFrames, s->id, fCopiedFrames, fVig0[SWEET_SSPP_UBWC_ERROR / 4]);
++			fVig0[SWEET_SSPP_UBWC_ERROR / 4] = 1u << 31;    /* clears them: each line tells of the frames since the last */
+ 		}
+ 		return true;
+ 	}
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index f1bbeb6..40760a4 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -1391,6 +1391,15 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
+ 			ret = (s != NULL && sweet_surface_get(s)) ? returnSurface(s, args) : kIOReturnBadArgument;
+ 		}
+ 		sweet_surface_web_lookup(s, "by port");
++		/* Who opens a screen-sized surface by port, and how it went (the App Library's snapshot: 4512-byte rows). */
++		static uint32_t told;
++		if ((ret != kIOReturnSuccess || (s != NULL && s->width >= 1000 && s->height >= 2000)) && told < 48) {
++			char who[32];
++			told++;
++			proc_selfname(who, (int)sizeof(who));
++			IOLog("SWEET SURF: %s opens by port %#x: id %u %ux%u bpr %u: %#x\n", who, (uint32_t)arg0, s ? s->id : 0,
++			    s ? s->width : 0, s ? s->height : 0, s ? s->bytesPerRow : 0, ret);
++		}
+ 		char name[32];
+ 		if (sweet_surf_web(name, sizeof(name))) {
+ 			sweet_surface_web_logged++;
