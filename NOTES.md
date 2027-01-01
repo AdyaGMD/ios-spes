@@ -1,3 +1,22 @@
+# App Library fixed, compressed screen, wallpaper twins; scrolling 32-34 ms of 17, 2027-01-01 (03:10)
+
+- Phone: root b46, kernel 0193 (CI 53076099276, xnu/out-0193), images shim/out/spes-ios-graphics-all68{,play,lin}.img. After a test run it
+  sits in OrangeFox recovery. Rollback: tools/spes-root-sync.py rollback research/spes-b46 --write (one step: b45).
+- COMPRESSED SCREEN WORKS (spesubwc=1; 0190, 0191, m2v/0004, turnip 0005). all65's black screen: the compositor's row mark never reached
+  Turnip. Scrolling 47.9-48.4 -> 34.7-35.9 ms GPU a submission, game/UI mix 19-20 -> 17.2-17.9. Pictures right. Pipe errors with the
+  register cleared (0192): still to be read at a late frame; nobody has looked at the panel with it yet.
+- APP LIBRARY BLACK: FIXED (b46, pictures "library", "library2"). SpringBoard's snapshot has 4512-byte rows; backboardd opened it (0193's
+  port log) but QuartzCore's is_viable_texture_from_iosurface refused it: the device answered 0 for iosurfaceReadOnlyTextureAlignmentBytes
+  (base class). Now 16, and surface textures asked with ShaderRead alone get RenderTarget too (as the davinci port does).
+- WALLPAPER TWINS (frontend/0005): CoreAnimation's pictures (newLinearTextureWithDescriptor over a buffer, plain rows) are copied once into
+  compressed textures: 35.6 -> 32.0-32.9 ms (b45), 33.8-34.4 (b46). Never for IOSurfaces: their seed is always 0 here.
+- VIDEO: software H.264 decodes 720p at 136-153 fps in the test tool (0191: planes report their rows). In an app: not tried.
+- tools/build-spes-metal-macos.sh checks frontend patches as a stack now. A failed older run had doubled hunks in the working source:
+  if that happens, rebuild the file from the patches.
+- NEXT: every full frame of a swipe starts with the same ~15 wallpaper draws (same pipelines and textures; vertices being checked). Keep
+  the finished wallpaper in a texture and copy it in instead. Then: video in Safari/Photos, blur at quarter size (S9+ patch 0003), notes,
+  play image (remove dev.spes.vtdecode and the TU_SPES_*/SPES_METAL_* env lines first).
+
 # GPU pool kernel works, the scrolling frame draw by draw, App Library background black, 2027-01-01 (00:45)
 
 - USER REQUESTS, new: (1) opening the App Library turns the wallpaper black: fix it; (2) video playback, as the Mi 9T port has
