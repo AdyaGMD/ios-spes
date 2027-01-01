@@ -1,0 +1,54 @@
+spes: treat 2436x1125 ALIAS linear images as UBWC (matches kernel 0199 + NegroniGL 0004)
+
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -495,6 +495,18 @@
+       if (!told) {
+          told = true;
+          fprintf(stderr, "SPES Turnip: screen surface used compressed, format %u usage %x\n", image->vk.format, image->vk.usage);
++      }
++   } else if (image->vk.tiling == VK_IMAGE_TILING_LINEAR && (image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
++       image->vk.extent.width == 2436 && image->vk.extent.height == 1125 &&
++       vk_format_get_blocksize(image->vk.format) == 4) {
++      /* spes: landscape 2436x1125 UBWC surface written by NegroniGL (0004) and sampled rotated by backboardd. */
++      static bool told_land;
++      modifier = DRM_FORMAT_MOD_QCOM_COMPRESSED;
++      image->force_linear_tile = false;
++      image->spes_land = true;
++      if (!told_land) {
++         told_land = true;
++         fprintf(stderr, "SPES Turnip: landscape 2436x1125 surface used compressed, format %u usage %x\n", image->vk.format, image->vk.usage);
+       }
+    }
+ #if DETECT_OS_LINUX || DETECT_OS_BSD
+@@ -1132,10 +1144,10 @@
+       memcpy_size->size = slice->size0;
+    }
+ 
+-   if (image->spes_screen) {
++   if (image->spes_screen || image->spes_land) {
+       /* as its maker described it */
+       pLayout->subresourceLayout.offset = 0;
+-      pLayout->subresourceLayout.rowPitch = SPES_UBWC_TAG_PITCH;
++      pLayout->subresourceLayout.rowPitch = image->spes_land ? SPES_UBWC_LAND_TAG_PITCH : SPES_UBWC_TAG_PITCH;
+       pLayout->subresourceLayout.arrayPitch = 0;
+       pLayout->subresourceLayout.size = image->total_size;
+       return;
+--- a/src/freedreno/vulkan/tu_image.h
++++ b/src/freedreno/vulkan/tu_image.h
+@@ -28,6 +28,7 @@
+    tu_fdl_view_depth(&iview->view, x)
+ 
+ #define SPES_UBWC_TAG_PITCH 5056
++#define SPES_UBWC_LAND_TAG_PITCH 10432
+ extern FILE *spes_log; /* TU_SPES_TUNE_LOG, tu_autotune.cc */
+ 
+ struct tu_image
+@@ -49,6 +50,7 @@
+ 
+    bool ubwc_enabled;
+    bool spes_screen; /* a surface the display reads compressed */
++   bool spes_land;   /* a 2436x1125 landscape surface NegroniGL writes compressed */
+    bool force_linear_tile;
+    bool is_mutable;
+ };

@@ -6,7 +6,7 @@ Phone: in OrangeFox recovery (`ro.product.device` == `spes`), running **`shim/ou
 Focus: **constant 60 fps Home Screen AND Geometry Dash 60 fps** in **hands-free** loops; visual fixes parked, volume slider dropped.
 Full resolution only (`1125x2436`). Target 16.67 ms a frame.
 
-Observed (2027-01-01 speed runs `b93`–`b107`, logs in `research/loop/` and peeks in `research/loop/peek/`):
+Observed (2027-01-01 speed runs `b93`–`b109`, logs in `research/loop/` and peeks in `research/loop/peek/`):
 - **`b93-gd-work`** (`all73`, `SPES_METAL_DRAWS=gd-draws.txt`, `peek-b93/gd-draws.txt` 4.6 MB, 6,999 unique ENCs):
   - Home Screen (`<100 s`): `177` `1125×2436` ENCs (`103` `load 1`, `177` `store 1`), top by clipped px:
     `PBGRABsovXm_TcmaA2LlnXhf` (`330.5 Mpx`, `n=472`), `PBGRAXm_TimgBvcmA2Xhfn_Isrc` (`200.1 Mpx`, `n=73`),
@@ -48,6 +48,14 @@ Observed (2027-01-01 speed runs `b93`–`b107`, logs in `research/loop/` and pee
 - **`b106-gd-unsafe`** (`NEGRONIMETAL_POLICY=unsafe` + `m2v/0013` on GD; **not kept**):
   - `fills held` stayed at `359` (`29` loadskip) instead of `5,632` (`2,658` loadskip) — full-screen `PBGRAXm_A2Xhf` ran unhidden, raising `sp-stall-rb` **`92.1 → 951.3 M` (10.3×)**, `3d-px` **`2,049 → 3,130 M`**, `GPU worked` **`5.3 → 6.5 ms`**, `s_bb → g` **`4.0 → 6.6 ms`**, dropping `pace` **`249 → 197–229 f/5 s`**. Directly confirmed the `~2.6 ms/frame` win of `frontend/0012` + `m2v/0012`!
 - **`b107-restore-b101`** (restored clean `b101` root: `all74.img` + `m2v/0001..0012` + `frontend/0001..0012`, `NegroniMetal` SHA256 `2861381b...`, safe `compositor`, `SPES_FAST_BAR=1`, `GeometryJump` `FD_MESA_DEBUG=gmem`; written, flushed, and read back).
+- **`b108-home-fast-f16`** (`all74.img`, **`m2v/0013-spes-turnip-fast-f16.patch`**: native Turnip FP16 **without** `NoContraction` or `Fma(x,y,-0.0)`; `NegroniMetal` SHA256 `4ed7f137...`):
+  - Crisp `shots-all74-b108-home-fast-f16.png` (zero visual artifacts); swipe opened App Switcher (`rp1 dr8`), direct comparison vs `b105-home-unsafe`:
+    - `pace`: **`207–209 → 215–216 f/5 s` (`43.2 fps`)**, `1v` **`116–118 → 131–132`**, `2v` **`90–91 → 82–85`**, `0` `3v`.
+    - `GPU worked`: **`23.98 → 23.12 ms/frame` (`-0.86 ms`)**; `fs-alu`: **`7,752 → 6,026 M` (`-22.3%`)**, `fs-alu16`: **`0% → 78.7%`**; `sp-stall-rb`: **`1,909 → 1,650 M` (`-13.6%`)**; `tp-busy`: **`2,215 → 2,054 M` (`-7.3%`)**.
+    - Note: `uche-read-sp` rose `4.6 → 20.6 M` specifically on the App Switcher blur shader (`0.0 M` on Home/Library).
+- **`b109-gd-fast-f16`** (`all74.img`, `m2v/0013` + `SPES_FAST_BAR=1` on GD):
+  - Crisp `shots-all74-b109-gd-fast-f16.png`; `fills held 5,712 hidden 5,582 loadskip 2,698`, `mean ctc 7,654 → 7,367 us`, `pace 220–229 f/5 s`, `GPU 5.42–5.53 ms`, `rb-busy 2,135–2,171 M`. Still dominated by linear 90°-rotated `2436×1125` `bpr 9984` (`uche-mem-latency 510 cy`, `tp-l1-miss 137 M`, `rb-stall-cwrite 271 M`, `rb-stall-ccu 284 M`).
+- **In progress: `2436×1125` shared UBWC + A610 `14/7/0` in `NegroniGL`**: `xnu/patches/0199-spes-census-off-and-gd-ubwc.patch` (`kcheck.sh` OK), `gles/0003` (`14/7/0`), `gles/0004`, `turnip/0008`, `frontend/0013`, `m2v/0014`.
 - **Next steps to hit 300/300 in GD and 60 fps on Home/Library**:
   - GD: eliminate the alternating `rp2 dr4 kpx5352` (`ENC 7` materializing on odd frames) and reduce the linear 90°-rotated `2436×1125` (`bpr 9984`) read/write cost (`rb-stall-cwrite 270 M`, `uche-mem-latency 505 cy`) — e.g., UBWC/tiled drawable or avoiding 90° linear sampling.
   - Home/Library: `rp5` (`14.3 ms`) is already `< 16.67 ms`; `rp12` (`20–23 ms`, `4.56` full screens/frame) is GPU-bound in `TcmaA2LlnXhf` (`482 Mpx`), `TimgBvcmA2Xhfn_Isrc` (`200 Mpx`), and `2d-px` (`3.53 M/frame`). Also consider defaulting `spesgpucensus` to `0` in a future kernel patch (`0199`).

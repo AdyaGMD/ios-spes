@@ -1,0 +1,18 @@
+spes: import 2436x1125 BGRA IOSurfaces marked by kernel 0199 as DRM_FORMAT_MOD_QCOM_COMPRESSED
+
+--- a/surface.c
++++ b/surface.c
+@@ -162,6 +162,13 @@
+ 		wh.offset = info.offset;
+ 		wh.size = info.size;
+ 		pixel_format = info.pixel_format;
++		/* spes: 2436x1125 BGRA surface marked with SPES_UBWC_TAG_SIZE by kernel 0199 (matched by Turnip 0008). */
++		if (info.width == 2436 && info.height == 1125 && info.row_bytes == 9984 &&
++		    info.size == 12320768 && info.pixel_format == 'BGRA') {
++			static bool logged_ubwc;
++			wh.modifier = DRM_FORMAT_MOD_QCOM_COMPRESSED;
++			if (!logged_ubwc) { logged_ubwc = true; ngl_log("negronigl: 2436x1125 IOSurface %u using UBWC", info.surface); }
++		}
+ 	}
+ 	/* softpipe: sw_winsys.c maps the IOSurface itself (WINSYS_HANDLE_TYPE_SHARED, handle = ID) */
+ 	struct pipe_screen *screen = ngl_screen();

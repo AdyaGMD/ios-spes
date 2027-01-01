@@ -1,0 +1,22 @@
+spes: pass ALIAS flag and treat bytes as opaque for 2436x1125 UBWC surfaces (row pitch 10432)
+
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -2701,7 +2701,7 @@
+         // spes: the kernel's mark of a surface the display reads compressed (xnu/patches/0190). The
+         // flag, which nothing else here sets, tells Turnip (userland/turnip-patches/0005).
+         let flags = vk::ImageCreateFlags::from(plan.flags);
+-        let marked = row_pitch == 5056 && plan.extent == [1125, 2436, 1];
++        let marked = (row_pitch == 5056 && plan.extent == [1125, 2436, 1]) || (row_pitch == 10432 && plan.extent == [2436, 1125, 1]);
+         let flags = if marked { flags | vk::ImageCreateFlags::ALIAS } else { flags };
+         spes_shadowed(plan, row_pitch, if marked { "marked compressed" } else { "not marked" });
+         let info = plan
+@@ -5831,7 +5831,7 @@
+ /// spes: an image over a buffer's bytes; over a surface the kernel marked compressed (row length 5056) the bytes are no texels,
+ /// so blits and the processor's reads take the image.
+ fn spes_over(image: Arc<Image>, texels: Arc<Texels>) -> Storage {
+-    if texels.layout.row_pitch == 5056 && image.plan.extent == [1125, 2436, 1] {
++    if (texels.layout.row_pitch == 5056 && image.plan.extent == [1125, 2436, 1]) || (texels.layout.row_pitch == 10432 && image.plan.extent == [2436, 1125, 1]) {
+         return Storage::Image(image);
+     }
+     Storage::Alias { image, texels }

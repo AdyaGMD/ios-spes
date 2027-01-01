@@ -1,0 +1,28 @@
+spes: tag 2436x1125 BGRA UBWC IOSurfaces (allocSize 12320768) with row pitch 10432 for m2v/Turnip
+
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -350,14 +350,20 @@
+  // spes: the size by which the kernel marks a surface the GPU and the display pipe keep compressed (xnu/patches/0190, 0191).
+  // metal2vulkan is told by a row length no surface has (m2v/0004); the texture still reports the surface's own.
+  const bool packed=surface && !planar && d.width==1125 && d.height==2436 && row==4608 && buffer.surfaceOwner && IOSurfaceGetAllocSize(buffer.surfaceOwner)==12320768;
++ const bool packedLand=surface && !planar && d.width==2436 && d.height==1125 && row==9984 && buffer.surfaceOwner && IOSurfaceGetAllocSize(buffer.surfaceOwner)==12320768;
++ const NSUInteger tagRow=packed?5056:(packedLand?10432:row);
+  NmbTextureDescriptor descriptor;if(!buffer || !textureDescriptor(d,&descriptor))return nil;
+  NmbTexture *handle=nullptr;
+  // spes: CoreAnimation draws a snapshot into a surface's texture it asked with ShaderRead alone; Apple's driver does not mind (davinci).
+  if(surface && d.usage==MTLTextureUsageShaderRead && d.pixelFormat==MTLPixelFormatBGRA8Unorm) {
+   NmbTextureDescriptor drawn=descriptor;drawn.usage|=MTLTextureUsageRenderTarget;
+-  handle=planar?nmb_texture_new_on_iosurface(buffer.handle,&drawn,offset,packed?5056:row,true,ycbcr):nmb_texture_new_on_buffer(buffer.handle,&drawn,offset,packed?5056:row,surface);
+- }
+- if(!handle)handle=planar?nmb_texture_new_on_iosurface(buffer.handle,&descriptor,offset,packed?5056:row,true,ycbcr):nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,packed?5056:row,surface);
++  handle=planar?nmb_texture_new_on_iosurface(buffer.handle,&drawn,offset,tagRow,true,ycbcr):nmb_texture_new_on_buffer(buffer.handle,&drawn,offset,tagRow,surface);
++ }
++ if(!handle)handle=planar?nmb_texture_new_on_iosurface(buffer.handle,&descriptor,offset,tagRow,true,ycbcr):nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,tagRow,surface);
++ if(surface && d.width==2436 && d.height==1125) {
++  static std::atomic<unsigned> ltold{0};
++  if(ltold++<12)NBLOG(@"native-metal: landscape surface rows %lu%s usage %lu: %s",(unsigned long)row,packedLand?" compressed":"",(unsigned long)d.usage,handle?"made":"refused");
++ }
+  if(surface && d.width==1125 && d.height==2436) {   // spes: is the kernel's mark of a compressed screen (0190) seen here?
+   static std::atomic<unsigned> told{0};
+   if(told++<12)NBLOG(@"native-metal: screen-sized surface rows %lu%s usage %lu: %s",(unsigned long)row,packed?" compressed":"",(unsigned long)d.usage,handle?"made":"refused");

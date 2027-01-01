@@ -1,0 +1,39 @@
+spes: default spesgpucensus=0 and size 2436x1125 BGRA surfaces (bpr 9984) to 12320768 for shared UBWC
+
+
+diff --git a/bsd/dev/spes_gpu_backend.h b/bsd/dev/spes_gpu_backend.h
+index d481cdd..50cdb61 100644
+--- a/bsd/dev/spes_gpu_backend.h
++++ b/bsd/dev/spes_gpu_backend.h
+@@ -447,7 +447,7 @@ uint32_t redwood_gpu_submit(const uint64_t *addresses,const uint32_t *words,uint
+   commands[n++]=0x70bf8003;commands[n++]=(uint32_t)addresses[i];
+   commands[n++]=(uint32_t)(addresses[i]>>32);commands[n++]=words[i];
+  }
+- if(sg_census<0){uint32_t v=1;(void)PE_parse_boot_argn("spesgpucensus",&v,sizeof(v));sg_census=v!=0;}
++ if(sg_census<0){uint32_t v=0;(void)PE_parse_boot_argn("spesgpucensus",&v,sizeof(v));sg_census=v!=0;}
+  if(sg_census)for(unsigned i=0;i<count;++i)spes_gpu_census(addresses[i],words[i],0);
+  uint32_t fence=sg.fence+1;
+  commands[n++]=0x70268000;
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index ed9f237..d45f715 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -995,6 +995,18 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 			IOLog("SWEET SURF: screen surface %ux%u size %u: %s\n", s->width, s->height, s->allocSize,
+ 			    s->ubwc ? "scanout slot, compressed" : slot >= 0 ? "scanout slot" : "no scanout slot free (copied by the processor)");
+ 		}
++		if (scan == NULL && s->width == 2436 && s->height == 1125 && s->pixelFormat == 0x42475241u &&
++		    s->bytesPerRow == 9984) {
++			static int ubwc_land = -1;
++			if (ubwc_land < 0) {
++				ubwc_land = 0;
++				(void)PE_parse_boot_argn("spesubwc", &ubwc_land, sizeof(ubwc_land));
++			}
++			if (ubwc_land) {
++				s->allocSize = SPES_UBWC_TAG_SIZE; /* 0199: 12320768 marks 2436x1125 UBWC for NegroniGL/Turnip */
++				IOLog("SWEET SURF: landscape 2436x1125 size bumped to %u for UBWC\n", s->allocSize);
++			}
++		}
+ 		if (scan == NULL && (scan = SpesPoolMemory::with(s->allocSize, true)) != NULL) {        /* 0186 */
+ 			s->memory = scan;
+ 			s->mapCache = kIOMapCopybackCache;

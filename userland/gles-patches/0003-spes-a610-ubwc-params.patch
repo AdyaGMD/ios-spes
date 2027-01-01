@@ -1,0 +1,21 @@
+spes: report A610 bank/swizzle/macrotile (14/7/0) instead of A730 (16/6/1) in negroni_drm.c, matching Turnip
+
+--- a/drm/negroni_drm.c
++++ b/drm/negroni_drm.c
+@@ -480,13 +480,13 @@
+ 		p->value = 0;
+ 		return 0;
+ 	case MSM_PARAM_HIGHEST_BANK_BIT:
+-		p->value = NGL_A730_HIGHEST_BANK_BIT;
++		p->value = info.chip_id == 0x06010001u ? 14 : NGL_A730_HIGHEST_BANK_BIT;
+ 		return 0;
+ 	case MSM_PARAM_UBWC_SWIZZLE:
+-		p->value = NGL_A730_UBWC_SWIZZLE;
++		p->value = info.chip_id == 0x06010001u ? 7 : NGL_A730_UBWC_SWIZZLE;
+ 		return 0;
+ 	case MSM_PARAM_MACROTILE_MODE:
+-		p->value = NGL_A730_MACROTILE_MODE;
++		p->value = info.chip_id == 0x06010001u ? 0 : NGL_A730_MACROTILE_MODE;
+ 		return 0;
+ 	default:
+ 		/* VA_START/VA_SIZE etc.: no user-space GPU address space (msm 1.7 softpin) */
