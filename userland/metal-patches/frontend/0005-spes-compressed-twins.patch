@@ -1,7 +1,7 @@
 spes: compressed twins of big unchanging surfaces for CoreAnimation to sample; SpringBoard's snapshot surfaces are logged.
 
---- a/phone/metal2/NativeBridgeMetalFrontend.mm
-+++ b/phone/metal2/NativeBridgeMetalFrontend.mm
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
 @@ -10,6 +10,7 @@
  #import <Metal/Metal.h>
  #import <IOSurface/IOSurfaceRef.h>
@@ -20,11 +20,21 @@ spes: compressed twins of big unchanging surfaces for CoreAnimation to sample; S
  @end
  @implementation NBBuffer
  - (void)dealloc {
-@@ -655,7 +659,74 @@
-    buffer.wrapped,(unsigned long)nmb_buffer_length(buffer.handle),commandBuffer.label);
+@@ -198,6 +202,10 @@
+ static void (*gSurfaceHook)(const void *base,uint64_t bytes,uint32_t surface);
+ extern "C" void native_bridge_metal_set_surface_hook(void (*hook)(const void *,uint64_t,uint32_t)) {gSurfaceHook=hook;}
+ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
++ if(IOSurfaceGetWidth(surface)==1125 && IOSurfaceGetHeight(surface)==2436 && IOSurfaceGetBytesPerRow(surface)!=4608) {   // spes: SpringBoard's snapshots
++  static std::atomic<unsigned> told{0};
++  if(told++<8)NBLOG(@"native-metal: snapshot surface %u rows %zu at %p",IOSurfaceGetID(surface),IOSurfaceGetBytesPerRow(surface),base);
++ }
+  struct Key {uint64_t identity,address,bytes;};
+  const Key value={IOSurfaceGetID(surface),(uintptr_t)base,bytes};
+  NSValue *key=value.identity?[NSValue valueWithBytes:&value objCType:@encode(Key)]:nil;
+@@ -656,6 +664,73 @@
    return;
   }
-+}
+ }
 +/*
 + * spes: compressed twins. CoreAnimation draws the wallpaper's layers (1326x1326, 1271x1823, ... pictures other processes made, kept as
 + * plain rows in IOSurfaces) into every frame; the A610 reads plain rows at about half the speed of its own compressed tiles (vkbench).
@@ -90,12 +100,12 @@ spes: compressed twins of big unchanging surfaces for CoreAnimation to sample; S
 + static unsigned told=0;
 + if(told++<24)NBLOG(@"native-metal: twin of surface %u %lux%lu, %lld KB of twins",surface,(unsigned long)t.width,(unsigned long)t.height,(long long)(gSpesTwinBytes.load()>>10));
 + return nil;
- }
++}
 +
  @implementation NBEncoder
  - (void)dealloc {if(_handle)nmb_encoder_discard(_handle);}
  - (bool)check:(bool)ok what:(const char *)what {
-@@ -696,6 +767,10 @@
+@@ -696,6 +771,10 @@
  - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
   if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
   if(texture)[_commandBuffer.resourceOwners addObject:texture];
@@ -106,7 +116,7 @@ spes: compressed twins of big unchanging surfaces for CoreAnimation to sample; S
   if(texture && [(NBTexture *)texture surface])[_commandBuffer.surfaces addObject:texture];
   if(texture && (texture.usage&MTLTextureUsageShaderWrite))[_commandBuffer wroteTexture:texture];   // NegroniMetal: may be written
   [self check:nmb_encoder_set_texture(_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"];
-@@ -1125,7 +1200,7 @@
+@@ -1125,7 +1204,7 @@
  - (void)setProtectionOptions:(uint64_t)options {if(options)[self refuse:[NSString stringWithFormat:@"protection options 0x%llx",options]];}
  - (void)wroteTexture:(id)texture {
   IOSurfaceRef surface=[texture isKindOfClass:[NBTexture class]]?[(NBTexture *)texture surface]:nullptr;
@@ -115,7 +125,7 @@ spes: compressed twins of big unchanging surfaces for CoreAnimation to sample; S
  }
  - (void)refuse:(NSString *)what {
   if(!self.encodeFailure){self.encodeFailure=what;NBLOG(@"native-metal: command buffer refused: %@",what);}
-@@ -1266,7 +1341,7 @@
+@@ -1266,7 +1345,7 @@
   auto attachment=[&](MTLRenderPassAttachmentDescriptor *a,NmbPassAttachment &out)->bool {
    if(!a.texture)return true;
    if(![(id)a.texture isKindOfClass:[NBTexture class]])return false;
@@ -124,15 +134,3 @@ spes: compressed twins of big unchanging surfaces for CoreAnimation to sample; S
    [_resourceOwners addObject:texture];
    out.texture=texture.handle;out.level=a.level;out.slice=a.slice;out.depth_plane=a.depthPlane;out.load=a.loadAction;out.store=a.storeAction;
    return true;
-@@ -1943,6 +2018,11 @@
- // 4 KiB context by Turnip), so every process that imports the surface renders and samples the same memory.
- - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane {
-  if(!surface || !d || plane || IOSurfaceGetPlaneCount(surface))return nil;
-+ if(IOSurfaceGetWidth(surface)==1125 && IOSurfaceGetHeight(surface)==2436 && IOSurfaceGetBytesPerRow(surface)!=4608) {   // spes: SpringBoard's snapshots
-+  static std::atomic<unsigned> told{0};
-+  if(told++<8)NBLOG(@"native-metal: snapshot surface %u rows %zu at %p asked as fmt %lu usage %lu",IOSurfaceGetID(surface),IOSurfaceGetBytesPerRow(surface),
-+                    IOSurfaceGetBaseAddress(surface),(unsigned long)d.pixelFormat,(unsigned long)d.usage);
-+ }
-  noRotatedScreenTextures();
-  void *base=IOSurfaceGetBaseAddress(surface);const size_t page=(size_t)getpagesize(),allocation=IOSurfaceGetAllocSize(surface);
-  if(!page || (page&(page-1)) || !base || ((uintptr_t)base&(page-1)) || !allocation || allocation>SIZE_MAX-(page-1))return nil;
