@@ -1,66 +1,52 @@
-# START HERE: handoff to the next agent, 2027-01-01 (12:45)
+# START HERE: handoff to the next agent, 2027-01-01 (12:56)
 
-Phone: root **b69-planes-linear** (rollback: `tools/spes-root-sync.py rollback research/spes-b69-planes-linear --write`), booted on
-`shim/out/spes-ios-graphics-all71linplay.img` (kernel `0196`, CI `53130791810`, commit `db1f862`, no `spesubwc`, **NO `spesauto=`** — stays
-on while the user tests). Full resolution only (`1125x2436`: lowering it is "cheating" to the user). Target 17 ms a frame.
+Phone: root **b70-a610-ycbcr** (rollback: `tools/spes-root-sync.py rollback research/spes-b70-a610-ycbcr --write`), booting on
+`shim/out/spes-ios-graphics-all71linplay.img` (kernel `0196`, CI `53130791810`, commit `db1f862`, no `spesubwc`, **NO `spesauto=`**).
+Full resolution only (`1125x2436`: lowering it is "cheating" to the user). Target 17 ms a frame.
 
 Observed (2027-01-01 session):
-- **INSTAGRAM (goal 5 — feed loads; remaining visual/video/DM issues under test):**
-  - First blocker (`b65-insta`): all 14 Mach-O binaries in `/Applications/Instagram.app` were mode `0644`. After `chmod 755`, `dyld` aborted with
-    `@rpath/FBSharedFramework.framework/FBSharedFramework ... (security policy does not allow @ path expansion)` because `SWEET AMFI` marks signed
-    root-fs binaries `CS_PLATFORM_BINARY` (`sweet_amfi.c:272`) and returns `ENOPOLICY` for AMFI syscall `0x5a`.
-  - Fix (`b66-insta-paths`, no kernel rebuild): rewrote all `@rpath/` and `@executable_path/` refs in `Instagram.app` to
-    `/Applications/Instagram.app/Frameworks/...` with `install_name_tool`, kept `0755`, re-signed inside-out with ad-hoc signatures and
-    `research/batch14/instagram.entitlements`. Login screens + keyboard rendered cleanly (`shots-all71-b66-insta.png`, 0 crashes).
-  - Post-login crash (`all71play-b66-insta`, `Instagram-2027-01-01-041242.000.ips`): `brk #0x1` at `FBSharedFramework +0x61bce4` after
-    `igl::metal::HWDevice::queryDevices` returned an empty list (`Instagram` not in `clients`).
-  - Fix (`b67-insta-metal`): added `Instagram` to `/private/var/db/negronimetal/clients` (mode `644`). Login succeeded and feed loaded
-    (`research/loop/spes-ios-graphics-all71play-b67-insta-20270101-122842.txt`, `peek/peek-b67/metal.log`: Turnip A610 opened, 0 crashes).
-  - User feedback on `b67` (with 2 photos): DMs do not load; videos are black with audio (same as Safari); image posts are gray except ads
-    (images/GIFs in replies work); Reels/DM/Profile icons and the 2FA illustration + back arrow + spinner show perfectly regular alternating
-    horizontal/rectangular scrambled strips (avatars and text crisp).
-- **MULTI-PLANE IOSURFACES & BLACK VIDEO (goal 1 — fix installed in `b69-planes-linear`, awaiting test):**
-  - `b68` log (`research/loop/spes-ios-graphics-all71linplay-b68-20270101-123809.txt`) showed:
-    - `SpringBoard create id 20/21/36/39/51/61 787x1705 fmt 0x34323066 bpe 4 bpr 3328 planes 2 size 5685248`
-    - `SpringBoard create id 28/33/46/56 1125x2436 fmt 0x34323066 bpe 4 bpr 4608 planes 2 size 11239424`
-    - `Instagram create id 42 1440x2560 fmt 0x34323066 bpe 4 bpr 5888 planes 2 size 15073280`
-    - `Instagram create id 43 640x1136 fmt 0x34323066 bpe 4 bpr 2560 planes 2 size 2916352`
-    - `Instagram create id 64/65 1080x1920 fmt 0x34323076 bpe 1 bpr 1636 planes 2 size 3145728`
-  - `NativeBridgeMetalFrontend.mm:2407` (`newTextureWithDescriptor:iosurface:plane:`) unconditionally returned `nil` whenever
-    `plane || IOSurfaceGetPlaneCount(surface)` was nonzero, refusing all multi-plane surfaces.
-  - `com.apple.WebKit.GPU` (and `mediaserverd`, `SpringBoard`, `PosterBoard`, `chronod`) were also missing from `clients`.
-  - Fix (`userland/metal-patches/frontend/0007-spes-iosurface-planes.patch`, installed in `b69-planes-linear`): allow `plane < planes`,
-    read plane base offset and `IOSurfaceGetBytesPerRowOfPlane`, add `nmb_texture_new_on_iosurface(..., planar)` (`IoSurfacePlane::new(..., true)`),
-    store/return `iosurfacePlane`, log plane details on refusal, and add `com.apple.WebKit.GPU` to `/private/var/db/negronimetal/clients`.
-- **TURNIP `noubwc,sysmem` RULED OUT (`b68-noubwc-sysmem`):**
-  - Set `TU_DEBUG=noconform,noubwc,sysmem` (confirmed in `peek/peek-b68/metal.log` for both `backboardd` and `Instagram`), booted on
-    `all71linplay.img` (no display UBWC, no Turnip UBWC, no GMEM tiling).
-  - User confirmed: still no app switcher previews, illustrations still broken, still some flashing.
-  - Next isolated test (`userland/turnip-patches/0006-spes-force-linear.patch`, installed in `b69-planes-linear`): added `TU_SPES_LINEAR=1` to
-    force `TILE6_LINEAR` on non-depth/stencil images in `tu_image_init`, keeping `TU_DEBUG=noconform,noubwc,sysmem` from `b68` so only tiling changes.
-- **APP SWITCHER (goal 3 — parked earlier after ruling out frontend shortcuts and UBWC):**
-  - `b61-nosmall` (`SPES_SMALL_CUBE=0`, `all69` + `all71`): Today View rose 15–17 -> 26 ms; `metal.log` showed `small colour tables 0, not 865`.
-    User opened apps and saw the app switcher was still broken (`shots-all71-b61-nosmall.png` frame 5 showed Settings crisp on right, dark card on left).
-  - `b62-alloff` / `b63-swtest` / `b64-swtest2` (all 5 frontend shortcuts off + `SPES_METAL_DRAWS`):
-    `shots-all71-b64-swtest2.png` frame 8 (`t175`) still showed the same translucent purple strip (`~37–318 px` x `~421–1647 px`), no app cards,
-    scrambled top icons. `all71lin` (`spesubwc=0`, `shots-all71lin-b64.png`) still showed the strip. User confirmed still broken.
-  - Note: `b64` logs saved in `research/loop/peek/peek-b64/`; `b67` in `peek/peek-b67/`; `b68` in `peek/peek-b68/`.
-- **SAFARI / WEBKIT VIDEO (goal 1):**
-  - User observed Safari videos are black, audio plays. `SpesVideo.app` `WKWebView` decoded frames (`171/40` in `b63`, `115/40` in `b64`) with
-    `no MSE` and painted solid white or `#234`. Fix in `b69-planes-linear` (multi-plane IOSurfaces + `com.apple.WebKit.GPU` in `clients`).
-- **HOME SCREEN FLASHING (goal 4):**
-  - Still present on `b68` `all71linplay` (no UBWC, `0195`/`0196` logged `drawn while shown`).
+- **SMOKING GUN #1 — `negroni_drm.c` reported Adreno 730 tiling constants instead of Adreno 610 (goals 2, 3, Instagram illustrations):**
+  - On `b69-planes-linear` (`TU_SPES_LINEAR=1`, forcing `TILE6_LINEAR` on non-depth/stencil images), the user observed: **DMs work**, **most icons in
+    Instagram and the icons in the App Switcher are fixed**, some Instagram icons still scrambled, videos and Instagram feed images still broken.
+  - Cause found in `src/redwood-drm/negroni_drm.c:464-472`: `GET_PARAM` returned hardcoded A730 constants:
+    - `MSM_PARAM_HIGHEST_BANK_BIT` = `16` (A730) instead of **`14`** (SM6225 / A610 DTB)
+    - `MSM_PARAM_UBWC_SWIZZLE` = `6` (A730) instead of **`7`** (A610 + `dtb/spes-live.dtb`)
+    - `MSM_PARAM_MACROTILE_MODE` = `1` (`FDL_MACROTILE_8_CHANNEL`, A730) instead of **`0`** (`FDL_MACROTILE_4_CHANNEL`, A610)
+  - Because `tu_device.cc:1505` only falls back to `freedreno_dev_info.c` (`14/7/0`) when `GET_PARAM` fails/returns 0, the earlier patch in
+    `freedreno_dev_info.c` was ignored and **every `TILE6_3` texture, `UBWC` texture, and `fd6_tiled_memcpy` upload** used A730 layout on A610.
+  - Fix (`userland/turnip-patches/0007-spes-a610-ubwc-config.patch`, installed in `b70-a610-ycbcr`): return `14 / 7 / 0` when
+    `info.chip_id == 0x06010001u`. Removed `TU_SPES_LINEAR=1`, `noubwc`, and `sysmem` (`TU_DEBUG=noconform` only) to test full-speed `TILE6_3` + GMEM.
+- **SMOKING GUN #2 — `MTLPixelFormatYCBCR8_420_2P` (`fmt 500`) lacked `IoSurfaceYCbCr` facts (goals 1, 3, Instagram feed images/videos):**
+  - `b69` logs (`research/loop/spes-ios-graphics-all71linplay-b69-20270101-125000.txt`, `peek/peek-b69/metal.log`):
+    - **1,754** refusals of `MTLPixelFormatYCBCR8_420_2P` (`fmt 500`), including:
+      - `surface 58 is 373x373 bpr 1536 fmt 34323066 size 573440 plane 0/2 off 0 row 384, asked as 373x373 fmt 500 usage 1` (Instagram feed image)
+      - `surface 93/141 is 787x1705 bpr 3328 fmt 34323066 size 5685248 plane 0/2 off 0 row 800, asked as 787x1705 fmt 500 usage 1` (SpringBoard app switcher snapshot)
+    - `metal2vulkan`'s `ycbcr.rs` already implements `MTLPixelFormatYCBCR8_420_2P`, needing `IoSurfacePlane::with_ycbcr(...)`.
+  - Fix (`userland/metal-patches/frontend/0008-spes-iosurface-ycbcr.patch`, installed in `b70-a610-ycbcr`): added `struct NmbSurfaceYCbCr`,
+    passed `pixel_format`, `plane`, `width`, `height`, `chroma_offset`, `chroma_bytes_per_row`, and `IOSurfaceYCbCrMatrix` into `IoSurfaceYCbCr`.
+- **`b69` `backboardd` crashes (both identical):**
+  - `backboardd-2027-01-01-044749.ips` (pid 59) and `044842.ips` (pid 365): `RedwoodGPU: no addresses left for a buffer of 16384 bytes` ->
+    Turnip `tu_cs_reserve_space` returned `-2` -> `SIGSEGV` null write in `tu_emit_subpass_begin+284` (`cs->cur == NULL`).
+  - Cause: hit `SPES_GPU_BUFFERS = 2048` slot limit in `bsd/dev/spes_gpu_backend.h:15` (pool was only ~405–421 MiB of the 2 GiB VA arena),
+    triggered during `b69`'s 1,754 refused `fmt 500` imports + `TU_SPES_LINEAR=1`. Watch in `b70`; bump `SPES_GPU_BUFFERS` to `8192` in kernel if hit again.
+- **INSTAGRAM (goal 5):**
+  - `b65-insta`: `chmod 755` on 14 Mach-O binaries. `b66-insta-paths`: rewrote `@rpath/`/`@executable_path/` to absolute paths + inside-out ad-hoc
+    re-sign (workaround for `SWEET AMFI` `0x5a` `ENOPOLICY`). `b67-insta-metal`: added `Instagram` to `/private/var/db/negronimetal/clients`.
+  - `b69` confirmed **DMs work**, **most Instagram icons and app switcher icons fixed**, feed images/videos still broken due to `fmt 500`.
+- **Previous ruled-out hypotheses (`b61`–`b68`):**
+  - `SPES_SMALL_CUBE`, `SPES_WALL`, `SPES_HIDDEN_FILLS`, `SPES_LUMA_BOOST`, `SPES_TWINS`, `spesubwc=0`, `TU_DEBUG=noubwc,sysmem` did NOT fix the
+    periodic alternating strips (because `negroni_drm.c` A730 `16/6/1` still controlled `TILE6_3`!).
+  - `b64`, `b67`, `b68`, `b69` logs saved in `research/loop/peek/peek-b{64,67,68,69}/`.
 - **IMPORTANT TOOLING NOTE:** `tools/spes-loop.py` line 55 calls `fastboot getvar product`, which violates the hard rule ("never run fastboot getvar").
   Boot directly via `fastboot -s <serial> boot IMAGE` after verifying `adb shell getprop ro.product.device` == `spes`.
 
 Guesses / next steps (untested):
-- (1)/(3)/(5) Evaluate `b69-planes-linear` on `all71linplay.img`:
-  - Check whether videos play in Safari/Instagram and whether `SpringBoard`'s 2-plane `420f` surfaces (`787x1705`, `1125x2436`) give app switcher previews.
-  - Check whether `TU_SPES_LINEAR=1` fixes the periodic horizontal/rectangular strips in Instagram's 2FA illustration, icons, and app switcher.
-  - If `TU_SPES_LINEAR=1` fixes them -> Turnip `TILE6_3` layout/`fdl6_memcpy`/copy bug on A610 (inspect `tu_clear_blit.cc`, `fd6_layout.c`, `fd6_tiled_memcpy.cc`, `macrotile_mode`).
-  - If `TU_SPES_LINEAR=1` does NOT fix them -> check `m2v` `texture.rs` (`replace_region`, `copy_buffer_to_image`, `turnip_tail_rows`), `RedwoodGPU` cache flush (`0185`), and `backboardd` draws.
-- (5) After video & tiling test: check gray image posts vs working ads/reply GIFs, and check why Instagram DMs do not load (console/sandbox/keychain/network).
-- (4) Compare kernel `0194` (`all69play.img`, no `0195` overlap) vs `0195`/`0196` (`drawn while shown`).
+- (1)/(2)/(3)/(5) Evaluate `b70-a610-ycbcr` on `all71linplay.img`:
+  - Check icons, Instagram illustrations, app switcher previews, Safari videos, Instagram feed images/videos, DMs, and GPU stability.
+  - If crisp and stable, next test `all71play.img` (`spesubwc=1`) — A610 `14/7/0` may also fix `spesubwc=1` pipe errors!
+  - If `no addresses left` happens again, bump `SPES_GPU_BUFFERS` from `2048` to `8192` in `bsd/dev/spes_gpu_backend.h`.
+  - If any `fmt 500` refusal remains in `metal.log`, read the exact reason from `ycbcr.rs` (`surface_planes`!).
+- (4) Home screen flashing: compare `all69play.img` (`0194`, no `0195` overlap) vs `all71play.img` (`0195`/`0196`, `drawn while shown`).
 
 How to work (phone plugged in; the user puts it into Fastboot with Power + Volume down when it hangs):
 - NEVER `fastboot getvar` (including via `tools/spes-loop.py`!). Only `fastboot boot IMAGE`, never flash. Check `adb shell getprop ro.product.device` is spes: a b4q phone is also used here.

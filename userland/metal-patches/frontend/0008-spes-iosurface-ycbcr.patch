@@ -1,0 +1,146 @@
+spes: pass multi-plane IOSurface YCbCr facts (IoSurfaceYCbCr) for MTLPixelFormatYCBCR8_420_2P
+
+--- a/flame/phone/metal2/bridge/NativeMetalObjects.h
++++ b/flame/phone/metal2/bridge/NativeMetalObjects.h
+@@ -87,8 +87,14 @@
+ NmbTexture *nmb_texture_new(NmbDevice *, const struct NmbTextureDescriptor *);
+ /* A linear texture over a buffer's bytes; iosurface marks the buffer as standing for a surface without planes (Metal's IOSurface rules). */
+ NmbTexture *nmb_texture_new_on_buffer(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row, bool iosurface);
+-/* A texture over an IOSurface plane (planar marks IOSurfaceGetPlaneCount(surface) > 0). */
+-NmbTexture *nmb_texture_new_on_iosurface(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row, bool planar);
++/* YCbCr facts of a multi-plane IOSurface (matrix: 0 none, 1 BT.601, 2 BT.709, 3 BT.2020, 4 SMPTE 240M, 5 other). */
++struct NmbSurfaceYCbCr {
++    uint32_t pixel_format, matrix;
++    uint64_t plane, width, height, chroma_offset, chroma_bytes_per_row;
++};
++/* A texture over an IOSurface plane (planar marks IOSurfaceGetPlaneCount(surface) > 0; ycbcr may be NULL). */
++NmbTexture *nmb_texture_new_on_iosurface(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row, bool planar,
++                                         const struct NmbSurfaceYCbCr *ycbcr);
+ NmbTexture *nmb_texture_new_linear(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row, uint64_t bytes_per_image);
+ /* whole: a view of every level and slice as format; else levels and slices are {start, count} and kind the view's texture type. */
+ NmbTexture *nmb_texture_new_view(NmbTexture *, uint64_t format, uint64_t kind, const uint64_t levels[2], const uint64_t slices[2], bool whole);
+--- a/flame/phone/metal2/bridge/NativeMetalObjects.rs
++++ b/flame/phone/metal2/bridge/NativeMetalObjects.rs
+@@ -20,7 +20,8 @@
+     BinaryArchive, BinaryArchiveDescriptor, BlitCommandEncoder, FamilyRow, FeatureRow, GpuFamily, RowState, BlitOption, Buffer, ClearColor, CommandBuffer, CommandQueue, ComputeCommandEncoder,
+     ComputePipelineState, DebugMessage, DepthStencilState, Device, DeviceOptions, MessageSeverity, MessageSink, Event, EventRef, Fence, Function, Heap, HeapDescriptor, HeapType, HostMemory, IoSurfacePlane, Library, LoadAction,
+     MetalLevel, Origin, PipelineOption, PipelineOptions, PurgeableState, PrivateCount, PrivateFlag, PrivateProperties, MAX_COLOR_ATTACHMENTS, Region, RenderCommandEncoder, RenderPassDescriptor, RenderPipelineState, ResourceOptions,
+-    SamplerState, ScissorRect, SharedEvent, SharedEventListener, Size, StoreAction, Texture, TextureDescriptor, Viewport, VisibilityResultMode,
++    SamplerState, ScissorRect, SharedEvent, SharedEventListener, Size, StoreAction, SurfaceYCbCrMatrix, Texture, TextureDescriptor, Viewport, VisibilityResultMode,
++    IoSurfaceYCbCr,
+ };
+ use std::cell::RefCell;
+ use std::ffi::{c_char, c_void, CStr};
+@@ -799,13 +800,41 @@
+     })
+ }
+ 
++#[repr(C)]
++pub struct NmbSurfaceYCbCr {
++    pub pixel_format: u32,
++    pub matrix: u32,
++    pub plane: u64,
++    pub width: u64,
++    pub height: u64,
++    pub chroma_offset: u64,
++    pub chroma_bytes_per_row: u64,
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nmb_texture_new_on_iosurface(buffer: *mut NmbBuffer, descriptor: *const NmbTextureDescriptor, offset: u64,
+-                                               bytes_per_row: u64, planar: bool) -> *mut NmbTexture {
++                                               bytes_per_row: u64, planar: bool, ycbcr: *const NmbSurfaceYCbCr) -> *mut NmbTexture {
+     guard(std::ptr::null_mut(), || {
+         let descriptor = texture_descriptor(descriptor)?;
+         let buffer = &get(buffer)?.0;
+-        let texture = buffer.new_texture_with_iosurface_plane(&descriptor, IoSurfacePlane::new(offset, bytes_per_row, planar));
++        let mut plane = IoSurfacePlane::new(offset, bytes_per_row, planar);
++        if !ycbcr.is_null() {
++            let y = unsafe { &*ycbcr };
++            let mut info = IoSurfaceYCbCr::new(y.pixel_format, y.plane, [y.width, y.height], y.chroma_offset, y.chroma_bytes_per_row);
++            let matrix = match y.matrix {
++                0 => None,
++                1 => Some(SurfaceYCbCrMatrix::Itu601),
++                2 => Some(SurfaceYCbCrMatrix::Itu709),
++                3 => Some(SurfaceYCbCrMatrix::Itu2020),
++                4 => Some(SurfaceYCbCrMatrix::Smpte240M),
++                _ => Some(SurfaceYCbCrMatrix::Other),
++            };
++            if let Some(m) = matrix {
++                info = info.with_matrix(m);
++            }
++            plane = plane.with_ycbcr(info);
++        }
++        let texture = buffer.new_texture_with_iosurface_plane(&descriptor, plane);
+         Ok(boxed(NmbTexture(texture.map_err(e("texture over iosurface"))?)))
+     })
+ }
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -346,7 +346,7 @@
+   gSurfaceFlushBytes+=it->second;gTimeSurfaceFlush.add(began);
+  }
+ }
+-static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface,bool planar=false) {
++static NBTexture *textureOnBuffer(NBBuffer *buffer,MTLTextureDescriptor *d,NSUInteger offset,NSUInteger row,bool surface,bool planar=false,const NmbSurfaceYCbCr *ycbcr=nullptr) {
+  // spes: the size by which the kernel marks a surface the GPU and the display pipe keep compressed (xnu/patches/0190, 0191).
+  // metal2vulkan is told by a row length no surface has (m2v/0004); the texture still reports the surface's own.
+  const bool packed=surface && !planar && d.width==1125 && d.height==2436 && row==4608 && buffer.surfaceOwner && IOSurfaceGetAllocSize(buffer.surfaceOwner)==12320768;
+@@ -355,9 +355,9 @@
+  // spes: CoreAnimation draws a snapshot into a surface's texture it asked with ShaderRead alone; Apple's driver does not mind (davinci).
+  if(surface && d.usage==MTLTextureUsageShaderRead && d.pixelFormat==MTLPixelFormatBGRA8Unorm) {
+   NmbTextureDescriptor drawn=descriptor;drawn.usage|=MTLTextureUsageRenderTarget;
+-  handle=planar?nmb_texture_new_on_iosurface(buffer.handle,&drawn,offset,packed?5056:row,true):nmb_texture_new_on_buffer(buffer.handle,&drawn,offset,packed?5056:row,surface);
++  handle=planar?nmb_texture_new_on_iosurface(buffer.handle,&drawn,offset,packed?5056:row,true,ycbcr):nmb_texture_new_on_buffer(buffer.handle,&drawn,offset,packed?5056:row,surface);
+  }
+- if(!handle)handle=planar?nmb_texture_new_on_iosurface(buffer.handle,&descriptor,offset,packed?5056:row,true):nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,packed?5056:row,surface);
++ if(!handle)handle=planar?nmb_texture_new_on_iosurface(buffer.handle,&descriptor,offset,packed?5056:row,true,ycbcr):nmb_texture_new_on_buffer(buffer.handle,&descriptor,offset,packed?5056:row,surface);
+  if(surface && d.width==1125 && d.height==2436) {   // spes: is the kernel's mark of a compressed screen (0190) seen here?
+   static std::atomic<unsigned> told{0};
+   if(told++<12)NBLOG(@"native-metal: screen-sized surface rows %lu%s usage %lu: %s",(unsigned long)row,packed?" compressed":"",(unsigned long)d.usage,handle?"made":"refused");
+@@ -2413,15 +2413,44 @@
+  if(!page || (page&(page-1)) || !base || ((uintptr_t)base&(page-1)) || !allocation || allocation>SIZE_MAX-(page-1))return nil;
+  const size_t bytes=(allocation+page-1)&~(page-1);
+  size_t offset=0,row=IOSurfaceGetBytesPerRow(surface);
++ NmbSurfaceYCbCr ycbcr={};const NmbSurfaceYCbCr *ycbcrPtr=nullptr;
+  if(planes) {
+   void *planeBase=IOSurfaceGetBaseAddressOfPlane(surface,plane);
+   if(!planeBase || (uintptr_t)planeBase<(uintptr_t)base)return nil;
+   offset=(size_t)((uintptr_t)planeBase-(uintptr_t)base);
+   row=IOSurfaceGetBytesPerRowOfPlane(surface,plane);
+   if(offset>=bytes || !row)return nil;
++  if(planes>=2) {
++   void *chromaBase=IOSurfaceGetBaseAddressOfPlane(surface,1);
++   const size_t chromaRow=IOSurfaceGetBytesPerRowOfPlane(surface,1);
++   if(chromaBase && (uintptr_t)chromaBase>=(uintptr_t)base && chromaRow) {
++    const size_t chromaOff=(size_t)((uintptr_t)chromaBase-(uintptr_t)base);
++    if(chromaOff<bytes) {
++     uint32_t matrix=0;
++     CFTypeRef mv=IOSurfaceCopyValue(surface,CFSTR("IOSurfaceYCbCrMatrix"));
++     if(mv) {
++      if(CFGetTypeID(mv)==CFStringGetTypeID()) {
++       CFStringRef ms=(CFStringRef)mv;
++       if(CFStringCompare(ms,CFSTR("ITU_R_601_4"),0)==kCFCompareEqualTo)matrix=1;
++       else if(CFStringCompare(ms,CFSTR("ITU_R_709_2"),0)==kCFCompareEqualTo)matrix=2;
++       else if(CFStringCompare(ms,CFSTR("ITU_R_2020"),0)==kCFCompareEqualTo)matrix=3;
++       else if(CFStringCompare(ms,CFSTR("SMPTE_240M_1995"),0)==kCFCompareEqualTo)matrix=4;
++       else matrix=5;
++      } else {
++       matrix=5;
++      }
++      CFRelease(mv);
++     }
++     ycbcr={(uint32_t)IOSurfaceGetPixelFormat(surface),matrix,(uint64_t)plane,
++            (uint64_t)IOSurfaceGetWidth(surface),(uint64_t)IOSurfaceGetHeight(surface),
++            (uint64_t)chromaOff,(uint64_t)chromaRow};
++     ycbcrPtr=&ycbcr;
++    }
++   }
++  }
+  }
+  NBBuffer *buffer=surfaceBuffer(surface,base,bytes);if(!buffer)return nil;
+- NBTexture *texture=textureOnBuffer(buffer,d,offset,row,true,planes>0);
++ NBTexture *texture=textureOnBuffer(buffer,d,offset,row,true,planes>0,ycbcrPtr);
+  if(!texture) {   // spes: which surface, and who asked (the first few)
+   static std::atomic<unsigned> said{0};
+   if(said++<6) {
