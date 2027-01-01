@@ -111,7 +111,10 @@ Observed (2027-01-01 speed runs `b93`–`b111`, logs in `research/loop/` and pee
   - **`clears = 0`** verified on Home Screen/Library too (`cbs = 21.4–22.5/f`, mostly 1 CB per pass).
   - Steady state: **`137–162 f/5 s`** (`35–65` `1v`, `rp5` **`14.2 ms`**, `rp12` **`22.3–22.5 ms`**), `2d-px = 477.7 M (3.49 M/f)` (remaining `2d-px` is in-pass `tu_clear_sysmem_attachment` `r2d_ops`, not `ReachClears`), `fs-alu = 10,800 M (78.8 M/f, 4.56 ops/sp-cycle)`, `GPU worked = 17.69 ms`.
   - Clean Home Screen progression vs `b115b`: `119–138 (9–35 1v) → 147–159 (38–64 1v) → 121–181 (14–93 1v) → 137–162 (35–65 1v)`.
-- **Next**: run **`b120-gd-fastclear`** (GD on `b118`/`b119` stack: `all75.img` + `m2v/0015..0017` + `frontend/0016..0017`), and build/test **`kernel 0201` (`spes_snap_us`)** to keep `fFlipCount == fVsyncCount` locked for **290–300 / 300 (60.0 fps GD)**.
+- **`b120-gd-fastclear`** (`all75.img`, `b118` `NegroniMetal` `0860c7a4...`, `SPES_FAST_BAR=1 SPES_FAST_CLEAR=1`, `shots-all75-b120-gd-fastclear.png` crisp):
+  - Rock-solid **`233–240 f/5 s`** (**`180` `1v`, `59–60` `2v`, `0–1` `3v`, `0` `4v`** — exact `1-1-1-1-2` beat!), `GPU worked 3.7 ms`, `uche-mem-latency 524.8 M`, `uche-read-tp 0.1 M`, `rp1 dr3 kpx2676` **`3,229 us`**, `rp2 dr4 kpx5352` **`3,266 us`**, `c1skip 317`.
+  - `TR b1`: `v=55, f=42, busy=0` — every single `f` landed at `v + 7.0..8.5 ms` (`fFlipCount < fVsyncCount`, so `swapPending` returned `done`).
+- **Next**: build **`kernel 0201`** (`spessnap_ms`, default `0`) so `fEager` waits `0..spessnap_ms` near end of vsync (`f` lands at `v_next + 0.0 ms`, keeping `fFlipCount == fVsyncCount` locked like `b115`'s `279 f/5 s` without `b114`'s `drawn while shown` penalty!).
 - **Next steps to hit 300/300 in GD and 60 fps on Home/Library**:
   - GD: eliminate the alternating `rp2 dr4 kpx5352` (`ENC 7` materializing on odd frames) and reduce the linear 90°-rotated `2436×1125` (`bpr 9984`) read/write cost (`rb-stall-cwrite 270 M`, `uche-mem-latency 505 cy`) — e.g., UBWC/tiled drawable or avoiding 90° linear sampling.
   - Home/Library: `rp5` (`14.3 ms`) is already `< 16.67 ms`; `rp12` (`20–23 ms`, `4.56` full screens/frame) is GPU-bound in `TcmaA2LlnXhf` (`482 Mpx`), `TimgBvcmA2Xhfn_Isrc` (`200 Mpx`), and `2d-px` (`3.53 M/frame`). Also consider defaulting `spesgpucensus` to `0` in a future kernel patch (`0199`).

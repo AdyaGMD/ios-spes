@@ -1,0 +1,42 @@
+spes: snap eager flips to next vsync when near end of frame (boot-arg spessnap_ms, default 0)
+
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 06087fb..9c4f21e 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -53,6 +53,7 @@ static IOLock *volatile sweet_grace_lock;
+ static volatile uint64_t sweet_other_submit_abs;
+ static volatile uint64_t sweet_last_vsync_abs;
+ static int sweet_grace_us = -1;
++static int sweet_snap_ms = -1;
+ 
+ extern "C" void
+ sweet_fb_other_submit(void)
+@@ -1385,6 +1386,26 @@ AppleCLCD::present(const uint8_t *rec, SweetSurface **surfaces)
+ 		while (!fPowerOff && fVsyncCount <= fFlipCount &&
+ 		    IOLockSleepDeadline(fLock, &fFlipCount, limit, THREAD_UNINT) != THREAD_TIMED_OUT) {
+ 		}
++		if (sweet_snap_ms < 0) {
++			int v = 0;
++			(void)PE_parse_boot_argn("spessnap_ms", &v, sizeof(v));
++			sweet_snap_ms = (v > 0 && v <= 16) ? v : 0;
++		}
++		if (sweet_snap_ms > 0 && !fPowerOff) {
++			uint64_t now = mach_absolute_time(), vs = sweet_last_vsync_abs;
++			uint64_t el_ns = 0;
++			if (vs != 0 && now >= vs) {
++				absolutetime_to_nanoseconds(now - vs, &el_ns);
++				uint64_t thresh_ns = (uint64_t)(16667 - sweet_snap_ms * 1000) * 1000ull;
++				if (el_ns >= thresh_ns && el_ns < 16667000ull) {
++					uint64_t cur_v = fVsyncCount;
++					clock_interval_to_deadline(20, kMillisecondScale, &limit);
++					while (!fPowerOff && fVsyncCount == cur_v &&
++					    IOLockSleepDeadline(fLock, &fFlipCount, limit, THREAD_UNINT) != THREAD_TIMED_OUT) {
++					}
++				}
++			}
++		}
+ 	}
+ 	if (fPowerOff) { IOLockUnlock(fLock); return true; }
+ 	if (fDirect && directPresent(rec, surfaces)) {
