@@ -49,13 +49,21 @@ PY
 fi
 # Apply newly added local patches even when the upstream source cache already exists.
 # Refuse divergent sources instead of silently building without the requested fix.
-for p in "$root"/userland/metal-patches/m2v/*.patch; do
-  if git -C "$m2v" apply --reverse --check "$p" 2>/dev/null; then
-    continue
-  fi
-  git -C "$m2v" apply --check "$p"
-  git -C "$m2v" apply --whitespace=nowarn "$p"
-  echo "m2v: spes $(basename "$p")"
+# Check m2v patches as a stack too (same reason as frontend/ below: 0006/0007/0008 touch the same files).
+mp=("$root"/userland/metal-patches/m2v/*.patch); mn=${#mp[@]}
+while [ "$mn" -gt 0 ]; do
+  t="$(mktemp -d "$b/mstack.XXXXXX")"; ok=1
+  sed -n 's|^+++ b/||p' "${mp[@]}" | sort -u | while read -r f; do mkdir -p "$t/$(dirname "$f")"; cp "$m2v/$f" "$t/$f"; done
+  for ((k = mn - 1; k >= 0; k--)); do
+    patch -p1 -R -s -f --no-backup-if-mismatch -d "$t" < "${mp[$k]}" >/dev/null 2>&1 || { ok=0; break; }
+  done
+  rm -rf "$t"; [ "$ok" = 1 ] && break
+  mn=$((mn - 1))
+done
+for ((k = mn; k < ${#mp[@]}; k++)); do
+  git -C "$m2v" apply --check "${mp[$k]}"
+  git -C "$m2v" apply --whitespace=nowarn "${mp[$k]}"
+  echo "m2v: spes $(basename "${mp[$k]}")"
 done
 # The same for the frontend, its bridge and the plug-in (paths from research/metal-build/src)
 # A later patch may change an earlier one's lines, so what is there is found by taking the stack off a copy from its top: the longest run of
