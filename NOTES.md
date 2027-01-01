@@ -1,4 +1,30 @@
-# START HERE: handoff to the next agent, 2027-01-01 (15:39)
+# START HERE: handoff to the next agent, 2027-01-01 (15:51)
+
+Phone: root **b87-nv12-2x2** (rollback: `tools/spes-root-sync.py rollback research/spes-b87-nv12-2x2 --write`), in OrangeFox
+recovery (`ro.product.device` == `spes`), running **`shim/out/spes-ios-graphics-all72.img`** (kernel `0197` `trust-surface-seed`, `spesubwc=1`, `spesauto=140`).
+Focus: **speed** (video playback + whole-iOS GPU work) in **hands-free** loops; visual fixes and right-side volume slider parked/dropped.
+Full resolution only (`1125x2436`: lowering it is "cheating" to the user). Target 17 ms a frame.
+
+Observed (2027-01-01 speed run `b87`, logs in `research/loop/` and `research/loop/peek/peek-b87/`):
+- **`b87-nv12-2x2`** (**current root**; `all72.img`, **`m2v/0011-spes-ycbcr-nv12-2x2.patch`**, safe default `compositor` policy, `TU_DEBUG=noconform,sysmem`, `NegroniMetal` SHA256 `f8eac029120619916451595e185a205da3b416d8d815996dc29b9b7022a79f00`):
+  - `nv12_2x2_matches_reference_exact` host unit test passed bit-exact (`1x1..19x13`, Video/Full, BT.601/709/2020, all committed profiles).
+  - **Simultaneous `AVPlayer` 720p + `WKWebView` 360p (`shots-all72-b87.png` crisp RGB on both players!)**:
+    - **GPU time/frame**: **`3.30–3.36 ms`** (vs `b83` `6.27–7.70 ms`, vs `b80` **`32.97 ms` = 10.0× faster!!**; matches `b77#9` `AVPlayer`-only `3.29 ms`!).
+    - **Workgroups**: `522,000 -> 134,320` (**3.9× fewer**, `146` dispatches).
+    - **`sp-busy - rb-busy` (compute cost)**: **`+491–507 M -> +191–197 M`** (`~3.0 ms -> ~1.17 ms` per `640x360` dispatch = **2.6× faster**!).
+    - **`fs-alu`**: **`5,458 M -> 2,655 M`** (**2.1× lower vs `b83`, 7.9× lower vs `b80` `21.0 B`!**), **`fs-alu16 = 0.0 M`**.
+    - **`rb-busy`**: **`1,382–1,712 M -> 813–864 M`**.
+    - **`SWEET FB: pace`**: **`276–279 f / 5 s (55.6 fps)`**, `254–256` hitting 1 vsync (**92%**); `AVPlayer` locked **30 fps**; `WKWebView` **`1/240` dropped for 12 s**, `23/420 (5.5%)` total (drops only during switcher).
+  - **Home Screen (8 windows)**: GPU mean **`16.17 ms` (`15.35–17.03 ms`)** — new best mean, below `16.67 ms`! `1,007 f / 40,225 ms (25.0 fps)`, `1-vsync 206 (20.5%)`.
+  - **Switcher (`#8` vs `b83#9`)**: **`16.17 ms`** (`sp-rb: +149 -> -25`, `falu: 8,588 -> 7,389 M`).
+- **Cumulative session speedups (`b80 -> b87`, full `1125x2436`, safe `compositor` policy)**:
+  - Video GPU time: **`32.97 -> 3.30 ms/frame` (10.0× faster)**; `fs-alu`: **`21.0 B -> 2.65 B`** (**21× less ALU/frame**); `fs-alu16`: **`2.06 B -> 0.0 M`**.
+  - Cache flush (`kernel 0197`): **`14.2 -> 1.1 ms/sub` (12.6× faster)**, `0` `by time` flushes during video/switcher.
+  - Home Screen GPU mean: **`17.72 -> 16.17 ms`** (UBWC: `rb-stall-ccu` **5.7×**, `rb-stall-cwrite` **13×**, `uche-mem-latency` **2.66×** lower).
+  - `WKWebView` dropped frames: **`248/421 (58.9%) -> 23/420 (5.5%)`**.
+- **Next optional speed steps**: test real **1080p** video (`SpesVideo` 1080p / Safari / Instagram) and verify `YCbCrConvertNv12_2x2` at `1920x1080` (~10 ms/frame estimate); consider hardware `VK_KHR_sampler_ycbcr_conversion` (Turnip A610 exposes it!) if 1080p/4K needs `< 2 ms`.
+
+# Previous handoff, 2027-01-01 (15:39)
 
 Phone: root **b86-ubwc-unsafe** (rollback: `tools/spes-root-sync.py rollback research/spes-b86-ubwc-unsafe --write`), in OrangeFox
 recovery (`ro.product.device` == `spes`), running **`shim/out/spes-ios-graphics-all72.img`** (kernel `0197` `trust-surface-seed`, `spesubwc=1`, `spesauto=140`).
