@@ -1,4 +1,22 @@
-# START HERE: handoff to the next agent, 2027-01-01 (15:26)
+# START HERE: handoff to the next agent, 2027-01-01 (15:33)
+
+Phone: root **b85-ubwc-gmem** (rollback: `tools/spes-root-sync.py rollback research/spes-b85-ubwc-gmem --write`), in OrangeFox
+recovery (`ro.product.device` == `spes`), running **`shim/out/spes-ios-graphics-all72.img`** (kernel `0197` `trust-surface-seed`, `spesubwc=1`, `spesauto=140`).
+Focus: **speed** (video playback + whole-iOS GPU work) in **hands-free** loops; visual fixes and right-side volume slider parked/dropped.
+Full resolution only (`1125x2436`: lowering it is "cheating" to the user). Target 17 ms a frame.
+
+Observed (2027-01-01 speed run `b85`, logs in `research/loop/` and `research/loop/peek/peek-b85/`):
+- **`b85-ubwc-gmem`** (`all72.img`, `TU_DEBUG=noconform` + `TU_SPES_TUNE=100000,...,0,0,0` forcing GMEM with UBWC):
+  - `gmem = 52,110–71,217` tiles/5 s on Home Screen (`sysmem = 408–585`), `shots-all72-b85.png` crisp RGB on both players.
+  - **MUCH slower than UBWC `sysmem` (`b83`)**:
+    - Home Screen: **`16.32 -> 23.46 ms` (+44% slower!)**, **`29.6 -> 22.4 fps`**, `1-vsync` **`35.2% -> 16.1%`**.
+    - Switcher: **`16.24 -> 19.39 ms`**.
+    - Video: **`5.47–7.70 -> 7.75–9.74 ms`**, `56.3 -> 53.7 fps`, `WKWebView` drops `24 -> 32`.
+    - `tp-l1-miss` stayed **`28.7%`** (identical to `sysmem`'s `28.8%`!).
+  - **Closed**: UBWC `sysmem` (`b83`, `TU_DEBUG=noconform,sysmem`) decisively beats forced GMEM on Adreno 610 (132 KiB tile memory).
+- Next: **`b86-ubwc-unsafe`** (`TU_DEBUG=noconform,sysmem` + `NEGRONIMETAL_POLICY=unsafe`), plus profiling `YCbCrConvertNv12` (`2×2` zero-branch) for 1080p video and checking Home Screen overdraw/offscreen passes in `b76/mdraws.txt`.
+
+# Previous handoff, 2027-01-01 (15:26)
 
 Phone: root **b84-ubwc-auto** (rollback: `tools/spes-root-sync.py rollback research/spes-b84-ubwc-auto --write`), in OrangeFox
 recovery (`ro.product.device` == `spes`), running **`shim/out/spes-ios-graphics-all72.img`** (kernel `0197` `trust-surface-seed`, `spesubwc=1`, `spesauto=140`).
