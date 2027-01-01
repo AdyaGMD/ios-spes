@@ -1,3 +1,26 @@
+# GPU pool kernel works, the scrolling frame draw by draw, App Library background black, 2027-01-01 (00:45)
+
+- USER REQUESTS, new: (1) opening the App Library turns the wallpaper black: fix it; (2) video playback, as the Mi 9T port has
+  (github.com/Pistachio-Project/hakios-xnu-kernel-davinci, drivers/board/sm7150_venus.c steps 1-8 + iokit/BoardVideo.cpp +
+  components/video/video_decoder.c); (3) look at how others got smooth: that one, github.com/DenialOfGravity/NamiOS and
+  github.com/danstronics/ios27-s9plus-exynos. Target stays 17 ms GPU a frame at 1125x2436.
+- all61's hang: EXPLAINED by reading the source. The submission check knew only 4 KiB tables and refused command buffers in
+  2 MiB blocks; the census and hostPush used phystokv() on pool memory, which panics. Fixed in 0188.
+- 0187 (CI 53052217381) booted: all62p0, log 001308, root b29: no faults, 0 frames held back (was ~49). A real hang or panic
+  reset has still not happened, so that part is untested.
+- 0188 + 0189 (CI 53061249185, commit 6808ab2 -> xnu/out-0189): all63 (pool and large pages ON), log 20270101-003341: boots, no
+  faults, 363 MB of buffers in the pool, small page mappings 2.7M -> 0.28M. Scrolling unchanged at 55.4-57.4 ms, game 20.2-21.3
+  ms. So neither page tables nor TLB misses are the limit.
+- GitHub cancelled both 0188 runs at 00:15 ("repository invocation blocked") and answered "Actions has been disabled for this
+  repository"; the user re-enabled it. One runner per build since then (macos-15), not two.
+- App Library black: REPRODUCED by 0189's pictures (library, library2 in S/shots63.png): pods and icons right, the full-screen
+  blurred wallpaper behind them black. No refused shader or pipeline in metal.log. Reduce Transparency is not set.
+- Turnip 0004 (TU_SPES_DRAW_LOG) works since b32: metal2vulkan records passes in SECONDARY command buffers, the log had missed
+  them. OBSERVED, flick to the App Library, pass of 50 draws, loads + stores the screen, second attachment 4 bytes, cleared, not
+  stored: 9.5 screens = 4 full-screen flat fills (fs 6778f2bb, 5 instructions), 1 full-screen layer of 68 instructions and 2
+  textures (fs 30320ab1, 35 % of all instructions), ~3.8 screens of half-screen layers. NEXT: names and blending (root b33).
+- IDEA from davinci: an attachment the draws do not touch gets no bin; without the second one tiles are 256x128 instead of 128x128.
+
 # 17 ms at 1125x2436: what was measured, and all61 hangs, 2026-12-31 (23:00)
 
 - USER: "you should get it to 17ms in the native resolution"; the flicker in Geometry Dash is "just that its low fps".
