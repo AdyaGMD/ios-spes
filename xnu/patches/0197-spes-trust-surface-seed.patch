@@ -1,0 +1,69 @@
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 4d27e37..0eb7a36 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -480,6 +480,7 @@ kernelView(uint64_t physical)
+  * Returns false (nothing pushed) for memory XNU does not manage: the caller pushes it as before.
+  */
+ static TUNABLE(uint32_t, gGPUModPush, "gpu_modpush", 1);
++static TUNABLE(uint32_t, gGPUTrustSeed, "gpu_trust_seed", 1);
+ 
+ static bool
+ pushModified(IOMemoryDescriptor * memory, uint64_t size, uint64_t * pushed)
+@@ -1041,6 +1042,9 @@ RedwoodGPUUserClient::surfaceBuffer(struct redwood_surface * request)
+ 		}
+ 	}
+ 	if (b != NULL) {
++		if (s->creator == proc_selfpid()) {
++			s->ownGPU = true;
++		}
+ 		memory->release();
+ 		s->release();
+ 	} else if ((b = newBuffer(s->memory, 0, size, 0, &request->handle)) != NULL) {
+@@ -1262,7 +1266,15 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 		 * modified bit of a wired mapping (arm_force_fast_fault), so each look found all of it written:
+ 		 * 6 MB, 3.5 ms a submission, twice a frame (all59).
+ 		 */
+-		bool again_due = b->surface != NULL && !b->surface->ownGPU && began - b->pushed >= again;
++		/*
++		 * 0197: also skip the 50 ms re-flush once a surface has been unlocked for writing at least
++		 * once (VideoToolbox, WebKit.GPU, CoreGraphics). Without this, WebKit.GPU's 6-9 MB surfaces
++		 * and decoded video frames hit 700-1140 by-time flushes per 5 s (14-25 MB, 6-10 ms CPU per
++		 * submission holding gGPULock) even when their seed did not move.
++		 */
++		bool trust_seed = gGPUTrustSeed != 0 && b->surface != NULL && b->surface->seenLocked;
++		bool again_due = b->surface != NULL && !b->surface->ownGPU && !trust_seed &&
++		    began - b->pushed >= again;
+ 		if (b->surface != NULL && b->pushed != 0 && !again_due && locked == b->seed) {
+ 			/*
+ 			 * 0183: nobody locked it for writing since. Looking at its pages for that was 3-5 ms of every
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 5bea6e3..b6bab3e 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -1601,8 +1601,11 @@ IOSurfaceRootUserClient::trapUnlock(void *id, void *options, void *seedOut,
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
+-	IOReturn ret = sweet_surface_seed_out(s, seedOut,
+-	    !((uintptr_t)options & kIOSurfaceLockReadOnly));
++	bool writeUnlock = !((uintptr_t)options & kIOSurfaceLockReadOnly);
++	if (writeUnlock) {
++		s->seenLocked = true;
++	}
++	IOReturn ret = sweet_surface_seed_out(s, seedOut, writeUnlock);
+ 	/* WebKit wrote into one of its tiles: are there pixels? 16 rows, 64 words each. */
+ 	if (sweet_surface_is_web(s->id) && !((uintptr_t)options & kIOSurfaceLockReadOnly) &&
+ 	    sweet_surface_web_unlocks < 64 && s->height != 0 && s->bytesPerRow >= 256) {
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 9f3c8ca..3cd9032 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -50,6 +50,7 @@ public:
+ 	int                       creator;      /* pid that made it */
+ 	bool                      ubwc;         /* compressed by the GPU: SPES_UBWC_* below (0190) */
+ 	bool                      ownGPU;       /* its maker handed it to the GPU itself: it draws there, not here (0185) */
++	bool                      seenLocked;   /* unlocked for writing at least once: trust seed, skip 50 ms re-flush (0197) */
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
