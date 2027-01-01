@@ -1,0 +1,80 @@
+spes: drop Chain B bar blur passes (144x308/146x310) and defer 565x1220/1128x2051 after bar; add fill diag counters
+
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -907,12 +907,16 @@
+  bool hasState;SpesState state;
+ };
+ static std::atomic<uint64_t> gSpesHeld{0},gSpesHidden{0},gSpesLoadSkip{0};
++static std::atomic<uint64_t> gSpesNoBox{0},gSpesNoInst{0},gSpesBarDrop{0},gSpesLazySkip{0};
+ static bool spesFastBar() {
+  static const bool on=[]{const char *v=getenv("SPES_FAST_BAR");return v && *v=='1';}();
+  return on;
+ }
+ static bool spesIsBarSize(NSUInteger w,NSUInteger h) {
+  return (w==17 && h==629) || (w==5 && h==81) || (w==7 && h==83);
++}
++static bool spesIsBarChainB(NSUInteger w,NSUInteger h) {
++ return (w==144 && h==308) || (w==146 && h==310);
+ }
+ extern "C" void native_bridge_metal_spes_fills(uint64_t out[2]) {out[0]=gSpesHeld;out[1]=gSpesHidden;}
+ /*
+@@ -1262,6 +1266,7 @@
+  _wallHolding=!_wallGoal.empty();
+  static uint64_t passes=0;
+  if(++passes%1500==0)NBLOG(@"native-metal: wallpaper kept: used %llu, broken off %llu, made %llu, state %d; small colour tables %llu, not %llu; fills held %llu hidden %llu loadskip %llu",(unsigned long long)gWall.used,(unsigned long long)gWall.broken,(unsigned long long)gWall.made,gWall.state,(unsigned long long)gSpesSmall.load(),(unsigned long long)gSpesSmallNot.load(),(unsigned long long)gSpesHeld.load(),(unsigned long long)gSpesHidden.load(),(unsigned long long)gSpesLoadSkip.load());
++ if(passes%1500==0)NBLOG(@"native-metal: spes diag: nobox %llu noinst %llu bardrop %llu lazyskip %llu",(unsigned long long)gSpesNoBox.load(),(unsigned long long)gSpesNoInst.load(),(unsigned long long)gSpesBarDrop.load(),(unsigned long long)gSpesLazySkip.load());
+ }
+ - (void)endEncoding {
+  if(_spesDrop || _spesLazy)return;
+@@ -1354,7 +1359,8 @@
+  static const bool on=[]{const char *v=getenv("SPES_HIDDEN_FILLS");return !(v && *v=='0');}();
+  const int kind=on && instances==1 && _pipeline && !_skipDraws?_pipeline.spesOpaque:0;
+  float box[4];
+- if(!kind || ![self spesBox:box of:d]){[self spesFlush];return false;}
++ if(!kind){if(on && _pipeline && _pipeline.spesOpaque==1 && instances!=1)gSpesNoInst++;[self spesFlush];return false;}
++ if(![self spesBox:box of:d]){if(kind==1)gSpesNoBox++;[self spesFlush];return false;}
+  for(size_t i=0;i<_fills.size();) {
+   const float *b=_fills[i].box;
+   float fx0=b[0],fy0=b[1],fx1=b[2],fy1=b[3];
+@@ -1548,7 +1554,7 @@
+ }
+ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
+  if(_spesDrop)return;
+- if(spesFastBar() && _again && _now.texture[3] && _now.texture[3].width==17 && _now.texture[3].height==629)return;
++ if(spesFastBar() && _again && _now.texture[3] && _now.texture[3].width==17 && _now.texture[3].height==629){gSpesLazySkip++;return;}
+  if(_spesLazy && ![self spesMaterialize])return;
+  gDraws++;self.commandBuffer->encodedWork.draws++;
+  if(![self drawAllowed])return;
+@@ -1570,7 +1576,7 @@
+ - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
+                 instanceCount:(NSUInteger)i baseVertex:(NSInteger)v baseInstance:(NSUInteger)bi {
+  if(_spesDrop)return;
+- if(spesFastBar() && _again && _now.texture[3] && _now.texture[3].width==17 && _now.texture[3].height==629)return;
++ if(spesFastBar() && _again && _now.texture[3] && _now.texture[3].width==17 && _now.texture[3].height==629){gSpesLazySkip++;return;}
+  if(_spesLazy && ![self spesMaterialize])return;
+  gDraws++;self.commandBuffer->encodedWork.draws++;
+  if(![(id)b isKindOfClass:[NBBuffer class]]){noteSkipped(b?@"drawIndexedPrimitives: foreign index buffer":@"drawIndexedPrimitives: nil index buffer",true);return;}
+@@ -1810,15 +1816,17 @@
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d {
+  id<MTLTexture> c0=d.colorAttachments[0].texture;
+  if(c0 && c0.width==1125 && c0.height==2436 && [(id)c0 isKindOfClass:[NBTexture class]] && [(NBTexture *)c0 surface])spesScreen(c0);
+- if(spesFastBar() && c0 && spesIsBarSize(c0.width,c0.height)) {
+-  spesAfterBar=true;
++ if(spesFastBar() && c0 && (spesIsBarSize(c0.width,c0.height) || (spesAfterBar && spesIsBarChainB(c0.width,c0.height)))) {
++  spesAfterBar=true;gSpesBarDrop++;
+   NBRenderEncoder *drop=[NBRenderEncoder new];drop->_spesDrop=true;drop.commandBuffer=self;
+   return (id<MTLRenderCommandEncoder>)drop;
+  }
+- bool deferPostBar=spesFastBar() && spesAfterBar && c0 && c0.width==1125 && c0.height==2436 &&
+-  d.colorAttachments[0].loadAction==MTLLoadActionLoad && d.colorAttachments[0].storeAction==MTLStoreActionStore &&
++ bool deferPostBar=spesFastBar() && spesAfterBar && c0 &&
++  ((c0.width==1125 && c0.height==2436 && d.colorAttachments[0].loadAction==MTLLoadActionLoad) ||
++   (c0.width==565 && c0.height==1220) || (c0.width==1128 && c0.height==2051)) &&
++  d.colorAttachments[0].storeAction==MTLStoreActionStore &&
+   !d.depthAttachment.texture && !d.stencilAttachment.texture && !d.visibilityResultBuffer;
+- spesAfterBar=false;
++ if(!(deferPostBar && (c0.width==565 || c0.width==1128)))spesAfterBar=false;
+  NmbRenderPassDescriptor pass={};
+  if(c0 && !deferPostBar) {
+   const uint64_t pixels=(uint64_t)c0.width*c0.height;

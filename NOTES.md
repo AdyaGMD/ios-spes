@@ -6,7 +6,7 @@ Phone: in OrangeFox recovery (`ro.product.device` == `spes`), running **`shim/ou
 Focus: **constant 60 fps Home Screen AND Geometry Dash 60 fps** in **hands-free** loops; visual fixes parked, volume slider dropped.
 Full resolution only (`1125x2436`). Target 16.67 ms a frame.
 
-Observed (2027-01-01 speed runs `b93`–`b109`, logs in `research/loop/` and peeks in `research/loop/peek/`):
+Observed (2027-01-01 speed runs `b93`–`b110`, logs in `research/loop/` and peeks in `research/loop/peek/`):
 - **`b93-gd-work`** (`all73`, `SPES_METAL_DRAWS=gd-draws.txt`, `peek-b93/gd-draws.txt` 4.6 MB, 6,999 unique ENCs):
   - Home Screen (`<100 s`): `177` `1125×2436` ENCs (`103` `load 1`, `177` `store 1`), top by clipped px:
     `PBGRABsovXm_TcmaA2LlnXhf` (`330.5 Mpx`, `n=472`), `PBGRAXm_TimgBvcmA2Xhfn_Isrc` (`200.1 Mpx`, `n=73`),
@@ -55,7 +55,16 @@ Observed (2027-01-01 speed runs `b93`–`b109`, logs in `research/loop/` and pee
     - Note: `uche-read-sp` rose `4.6 → 20.6 M` specifically on the App Switcher blur shader (`0.0 M` on Home/Library).
 - **`b109-gd-fast-f16`** (`all74.img`, `m2v/0013` + `SPES_FAST_BAR=1` on GD):
   - Crisp `shots-all74-b109-gd-fast-f16.png`; `fills held 5,712 hidden 5,582 loadskip 2,698`, `mean ctc 7,654 → 7,367 us`, `pace 220–229 f/5 s`, `GPU 5.42–5.53 ms`, `rb-busy 2,135–2,171 M`. Still dominated by linear 90°-rotated `2436×1125` `bpr 9984` (`uche-mem-latency 510 cy`, `tp-l1-miss 137 M`, `rb-stall-cwrite 271 M`, `rb-stall-ccu 284 M`).
-- **In progress: `2436×1125` shared UBWC + A610 `14/7/0` in `NegroniGL`**: `xnu/patches/0199-spes-census-off-and-gd-ubwc.patch` (`kcheck.sh` OK), `gles/0003` (`14/7/0`), `gles/0004`, `turnip/0008`, `frontend/0013`, `m2v/0014`.
+- **`b109c-gd-chainb`** (`all74.img`, `frontend/0014` Chain B bar drop/defer + fill diag counters, `NegroniMetal` `2e8d4f27...`):
+  - Back to fast speed, crisp `shots-all74-b109c-gd-chainb.png`; `spes diag: nobox 846 noinst 0 bardrop 9846 lazyskip 5264`, `fills held 5630 hidden 5483 loadskip 2653`, `mean ctc 7364 us`, `sp-stall-rb 75.6–86.1 M`, `pace 206–233 f/5 s` (oscillating with `drawn while shown 42–122`).
+- **`b110-gd-ubwc`** (**MAJOR GD BREAKTHROUGH**; `all75.img` = `kernel 0199`, `spesgpucensus=0` default, cmdline `575/607`, SHA256 `1a353fb3...`; `xnu/0199` + `gles/0003..0004` + `turnip/0008` + `frontend/0013..0014` + `m2v/0013..0014`):
+  - **`2436×1125` shared UBWC between `NegroniGL` and `Turnip`/`NegroniMetal` worked on the first boot**, razor sharp `shots-all75-b110-gd-ubwc.png`!
+  - Confirmed: `SWEET SURF: landscape 2436x1125 size bumped to 12320768 for UBWC`, `|GeometryJump| negronigl: 2436x1125 IOSurface 89 using UBWC`.
+  - **`uche-mem-latency` `21,467 → 517–561 M` (`40×` lower)**, **`uche-mem-samples` `42.2 → 1.8 M` (`22×` fewer)**, **`uche-read-tp` `80.9 → 0.1 M` (`809×` lower)**, **`tp-stall-uche` `4.9 → 0.1 M` (`49×` lower)**!
+  - **`GPU worked` `5,457–5,604 → 3,758–3,855 us` (`-31%`)**, `ccu-busy` **`2,198 → 1,474 M` (`-33%`)**, `rb-busy` **`2,189 → 1,821 M` (`-17%`)**, `sp-busy` **`1,924 → 1,573 M` (`-18%`)**, `tp-busy` **`1,881 → 1,527 M` (`-19%`)**.
+  - `ctc` in GD: **`2,895–3,484 us`** (`mean 5,638 us` overall, down from `7,364 us`); `3v` **`7–31 → 1–4`**, `4v` **`0`**, `polls busy` **`43–131 → 10–28`**, `drawn while shown` **`42–122 → 7–15`**, rock-solid **`234–241 f/5 s`**!
+  - **`SWEET TR:` smoking gun for the remaining `54–60` `2v` frames**: `GD` (`pid 315`) is **100.0% locked 60.0 fps (`0/52` > 20 ms)** submitting at `v + 7.3..10.4 ms` (`p50=8.6 ms`), and **`11/11` missed vsyncs** are `backboardd` calling `SwapWait` (`d`) at `v + 6.3..8.3 ms` — **0.9–1.5 ms before `GD` submits** — even though `BB` finishes in `p50=4.2 ms` (`e->g p50=2.2 ms`).
+- **Next**: shift `backboardd`'s `vsync` / `SwapWait` wake phase ~`3 ms` later (kernel `0200`) so `GD` lands before `BB` checks -> **`300/300` (60.0 fps locked GD)**!
 - **Next steps to hit 300/300 in GD and 60 fps on Home/Library**:
   - GD: eliminate the alternating `rp2 dr4 kpx5352` (`ENC 7` materializing on odd frames) and reduce the linear 90°-rotated `2436×1125` (`bpr 9984`) read/write cost (`rb-stall-cwrite 270 M`, `uche-mem-latency 505 cy`) — e.g., UBWC/tiled drawable or avoiding 90° linear sampling.
   - Home/Library: `rp5` (`14.3 ms`) is already `< 16.67 ms`; `rp12` (`20–23 ms`, `4.56` full screens/frame) is GPU-bound in `TcmaA2LlnXhf` (`482 Mpx`), `TimgBvcmA2Xhfn_Isrc` (`200 Mpx`), and `2d-px` (`3.53 M/frame`). Also consider defaulting `spesgpucensus` to `0` in a future kernel patch (`0199`).

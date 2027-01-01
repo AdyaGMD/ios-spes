@@ -1,0 +1,105 @@
+spes: wake backboardd SwapWait when a game submits near mid-frame (boot-arg spesgrace_us, default 0)
+
+
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+index 28d45f3..253f3c3 100644
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -226,6 +226,8 @@ struct redwood_worked {
+ #define GPU_PUSH_AGAIN_MS       50              /* a surface whose seed has not moved is pushed out of the cache again this long after the last */
+ 
+ extern "C" void sweet_fb_trace(char kind, uint32_t value);     /* SweetFramebuffer.cpp, 0195 */
++extern "C" void sweet_fb_other_submit(void);                      /* SweetFramebuffer.cpp, 0200 */
++extern "C" void proc_selfname(char *buf, int size);
+ static IOLock * gGPULock;                       /* around everything that is the GPU's (redwood_gpu_...) */
+ static bool gGPUReported;
+ static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
+@@ -1371,6 +1373,13 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 		}
+ 	}
+ 	sweet_fb_trace('s', request->fence);
++	if (request->fence != 0) {
++		char sname[32];
++		proc_selfname(sname, sizeof(sname));
++		if (strcmp(sname, "backboardd") != 0) {
++			sweet_fb_other_submit();
++		}
++	}
+ 	if (gpu_log && request->fence != 0) {
+ 		/* "tl: Q FENCE at US: N buffers, B of 4 MB or more, W words of commands": what was given (tl: q: what it took) */
+ 		uint32_t big = 0, all_words = 0;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 71356a8..06087fb 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -48,6 +48,25 @@ static bool sweet_trace_armed;
+ bool SweetFenceDone(uint32_t fence, uint64_t milliseconds);     /* RedwoodGPU.cpp */
+ extern "C" int proc_selfpid(void);
+ 
++/* 0200: wake backboardd's SwapWait right when a game submits near mid-frame instead of missing the vsync by ~1 ms. */
++static IOLock *volatile sweet_grace_lock;
++static volatile uint64_t sweet_other_submit_abs;
++static volatile uint64_t sweet_last_vsync_abs;
++static int sweet_grace_us = -1;
++
++extern "C" void
++sweet_fb_other_submit(void)
++{
++	uint64_t now = mach_absolute_time();
++	sweet_other_submit_abs = now;
++	IOLock *l = sweet_grace_lock;
++	if (l != NULL) {
++		IOLockLock(l);
++		IOLockWakeup(l, (void *)(uintptr_t)&sweet_other_submit_abs, false);
++		IOLockUnlock(l);
++	}
++}
++
+ extern "C" void
+ sweet_fb_trace(char kind, uint32_t value)
+ {
+@@ -794,6 +813,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	uint64_t now = mach_absolute_time();
+ 	uint64_t count = ++fb->fVsyncCount;
+ 	sweet_fb_trace('v', (uint32_t)count);
++	sweet_last_vsync_abs = now;
+ 	if (count == fb->fFlipCount + 1) {
+ 		fb->fOffAbs = now;
+ 	}
+@@ -2211,6 +2231,36 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		if (args->scalarInputCount >= 2 && (args->scalarInput[1] & 0x80000000u) != 0 &&
+ 		    fFB->swapPending((uint32_t)args->scalarInput[0])) {
+ 			ret = kIOReturnBusy;
++		} else if (args->scalarInputCount >= 2 && (args->scalarInput[1] & 0x80000000u) != 0 &&
++		    fFB->fDirect && fFB->fFlushTicks == 1) {
++			if (sweet_grace_us < 0) {
++				int v = 0;
++				(void)PE_parse_boot_argn("spesgrace_us", &v, sizeof(v));
++				sweet_grace_us = v > 0 && v <= 14000 ? v : 0;
++				if (sweet_grace_us > 0 && sweet_grace_lock == NULL) {
++					sweet_grace_lock = IOLockAlloc();
++				}
++			}
++			uint64_t grace = (uint64_t)sweet_grace_us;
++			if (grace > 0 && sweet_grace_lock != NULL) {
++				uint64_t now = mach_absolute_time(), vs = sweet_last_vsync_abs, os = sweet_other_submit_abs;
++				uint64_t el_ns = 0, os_age_ns = 0;
++				if (vs != 0 && os != 0 && now >= vs && now >= os) {
++					absolutetime_to_nanoseconds(now - vs, &el_ns);
++					absolutetime_to_nanoseconds(now - os, &os_age_ns);
++					/* Only when a game is active (<50ms), no submit yet this vsync, and in mid-frame window (5ms..grace). */
++					if (os_age_ns < 50000000ull && os < vs && el_ns >= 5000000ull && el_ns < grace * 1000ull) {
++						uint64_t dl = 0;
++						nanoseconds_to_absolutetime(grace * 1000ull - el_ns, &dl);
++						IOLockLock(sweet_grace_lock);
++						if (sweet_other_submit_abs < vs) {
++							(void)IOLockSleepDeadline(sweet_grace_lock, (void *)(uintptr_t)&sweet_other_submit_abs,
++							    now + dl, THREAD_ABORTSAFE);
++						}
++						IOLockUnlock(sweet_grace_lock);
++					}
++				}
++			}
+ 		}
+ 		break;
+ 	default:
