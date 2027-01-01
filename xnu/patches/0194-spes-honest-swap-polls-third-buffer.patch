@@ -1,0 +1,127 @@
+SwapWait's polls get an honest answer, so CoreAnimation takes a third screen buffer; frame pacing in the log
+
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index b88a63f..3f8ddca 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -210,6 +210,15 @@ public:
+ 	bool          fEager;         /* 0182: a frame goes to the pipe when the GPU is done, not at the vsync after */
+ 	uint64_t      fFlipCount;     /* 0179: the vsync count when the last flip was asked for (it happens at the next) */
+ 	uint32_t      fOffWaits, fOffLate;
++	/* 0194: an honest answer to SwapWait's polls, and how evenly frames reach the panel */
++	bool          fPoll;
++	uint32_t      fFlipSwap;      /* the swap of the last flip */
++	uint64_t      fPendingAbs;    /* when the queued swap came */
++	uint32_t      fPollBusy, fPollDone, fPollStale;
++	uint32_t      fPace[5];       /* frames that came 1, 2, 3, 4 and more vsyncs after the one before */
++	uint64_t      fPaceFrom;
++	bool          swapPending(uint32_t id);
++	void          pace(uint64_t before);
+ 	uint64_t      fOffTime;
+ 	bool          composeLayers(const uint8_t *rec, SweetSurface **surfaces);
+ 	/*
+@@ -442,6 +451,9 @@ AppleCLCD::start(IOService *provider)
+ 		OSSafeReleaseNULL(fWorkLoop);
+ 		return false;
+ 	}
++	int poll = 1;
++	PE_parse_boot_argn("sweetfb_poll", &poll, sizeof(poll));
++	fPoll = poll != 0;
+ 	fVsync = IOTimerEventSource::timerEventSource(this, &AppleCLCD::vsyncFired);
+ 	if (fVsync == NULL || fWorkLoop->addEventSource(fVsync) != kIOReturnSuccess) {
+ 		IOLog("SWEET FB: no vsync timer\n");
+@@ -992,6 +1004,7 @@ AppleCLCD::swap(const uint8_t *rec)
+ 		fPendingSurfaces[i] = sweet_surface_copy(get32(rec, 0x54 + 4 * i));
+ 	}
+ 	fSwapID = get32(rec, 0x50);
++	fPendingAbs = mach_absolute_time();
+ 	fDirty = true;
+ 	fMissed = 0;
+ 	sweet_fb_swap_count++;
+@@ -1088,6 +1101,63 @@ AppleCLCD::waitOffPanel(SweetSurface *s, uint32_t milliseconds)
+ 	IOLockUnlock(fLock);
+ }
+ 
++/*
++ * 0194: SwapWait as CoreAnimation uses it (IOMFBDisplay::can_update_: id, 0x80000000 and up, 0) is a question, not a
++ * wait: a page of its ring, and the screen buffer the page holds, is free once the swap after it is done, and
++ * kIOReturnBusy means ask again. Every swap used to be "done" at once, so it never had more than two buffers: the next
++ * frame was drawn into the one still on the panel, and waitOffPanel held it up until that had gone. A swap is done
++ * when the panel has taken it; the third buffer is then made by CoreAnimation itself. Found by NamiOS (its 0996, MIT).
++ * After 100 ms the answer is "done" whatever happened: waitOffPanel still keeps drawing off the panel.
++ */
++bool
++AppleCLCD::swapPending(uint32_t id)
++{
++	bool pending = false;
++
++	IOLockLock(fLock);
++	if (fPoll && fDirect && !fPowerOff) {
++		if (fDirty && get32(fPending, 0x50) == id) {
++			uint64_t ns;
++			absolutetime_to_nanoseconds(mach_absolute_time() - fPendingAbs, &ns);
++			pending = ns < 100 * NSEC_PER_MSEC;
++			fPollStale += !pending;
++		} else if (id == fFlipSwap && fVsyncCount <= fFlipCount) {
++			pending = true;         /* written, taken at the next vsync */
++		}
++		if (pending) {
++			fPollBusy++;
++		} else {
++			fPollDone++;
++		}
++	}
++	IOLockUnlock(fLock);
++	return pending;
++}
++
++/* With fLock held, a flip just asked for; the one before it was asked for at vsync `before`. */
++void
++AppleCLCD::pace(uint64_t before)
++{
++	uint64_t now = mach_absolute_time(), ns, gap = fVsyncCount - before;
++
++	if (gap < 30) {                 /* longer is a pause, not a slow frame */
++		fPace[gap <= 1 ? 0 : gap > 4 ? 4 : gap - 1]++;
++	}
++	absolutetime_to_nanoseconds(now - fPaceFrom, &ns);
++	if (ns < 5 * NSEC_PER_SEC) {
++		return;
++	}
++	uint32_t n = fPace[0] + fPace[1] + fPace[2] + fPace[3] + fPace[4];
++	if (fPaceFrom != 0 && n >= 20) {
++		IOLog("SWEET FB: pace: %u frames in %llu ms; after 1 vsync %u, 2 %u, 3 %u, 4 %u, more %u; polls busy %u done %u stale %u; %u waits for a buffer, %llu us each\n",
++		    n, ns / 1000000, fPace[0], fPace[1], fPace[2], fPace[3], fPace[4], fPollBusy, fPollDone, fPollStale,
++		    fOffWaits, fOffWaits ? fOffTime / 1000 / fOffWaits : 0);
++	}
++	bzero(fPace, sizeof(fPace));
++	fPollBusy = fPollDone = fPollStale = 0;
++	fPaceFrom = now;
++}
++
+ /* [compose] One panel row of a frame made of several layers (tested on the host by
+  * tests/test_fb_compose.py, which compiles the code between the two markers). */
+ struct sweet_fb_layer {
+@@ -1618,6 +1688,10 @@ AppleCLCD::scanFrom(uint64_t pa, uint32_t stride, SweetSurface *s)
+ 	fCtl0[SWEET_CTL_FLUSH / 4] = SWEET_CTL_FLUSH_VIG0;
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	fScanPhys = pa;
++	if (s != NULL) {
++		pace(fFlipCount);
++		fFlipSwap = get32(fPending, 0x50);
++	}
+ 	fFlipCount = fVsyncCount;
+ 	if (s != NULL) {
+ 		s->retain();
+@@ -2030,6 +2104,11 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		}
+ 		break;
+ 	case kSweetFBSwapWait:
++		if (args->scalarInputCount >= 2 && (args->scalarInput[1] & 0x80000000u) != 0 &&
++		    fFB->swapPending((uint32_t)args->scalarInput[0])) {
++			ret = kIOReturnBusy;
++		}
++		break;
+ 	default:
+ 		break;
+ 	}
