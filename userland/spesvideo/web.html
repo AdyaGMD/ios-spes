@@ -1,0 +1,14 @@
+<!doctype html><meta name=viewport content="width=device-width"><title>loading</title>
+<style>body{margin:0;background:#234;color:#fff;font:14px sans-serif}video{width:100%;display:block;margin-bottom:6px}</style>
+<video id=f muted playsinline loop autoplay></video><video id=m muted playsinline autoplay></video>
+<script>
+const bytes=Uint8Array.from(atob("CLIP"),c=>c.charCodeAt(0)),type='video/mp4; codecs="avc1.4d401e"',notes=[];
+const f=document.getElementById('f'),m=document.getElementById('m');
+f.src=URL.createObjectURL(new Blob([bytes],{type:'video/mp4'}));f.play().catch(e=>notes.push('f '+e.name));
+const M=window.MediaSource||window.ManagedMediaSource;
+if(M&&M.isTypeSupported(type)){const s=new M();m.src=URL.createObjectURL(s);
+ s.onsourceopen=()=>{const b=s.addSourceBuffer(type);b.onerror=()=>notes.push('append error');b.onupdateend=()=>{if(s.readyState=='open')s.endOfStream();m.play().catch(e=>notes.push('m '+e.name));};b.appendBuffer(bytes);};
+ m.onended=()=>{m.currentTime=0;m.play();};}else notes.push('no MSE');
+const one=(n,v)=>{const q=v.getVideoPlaybackQuality?v.getVideoPlaybackQuality():{};return n+' t='+v.currentTime.toFixed(2)+' ready='+v.readyState+' '+v.videoWidth+'x'+v.videoHeight+' frames='+q.totalVideoFrames+' dropped='+q.droppedVideoFrames+(v.error?' error '+v.error.code+' '+v.error.message:'');};
+setInterval(()=>{document.title=one('file',f)+' | '+one('mse',m)+' | '+notes.join(',');},500);
+</script>

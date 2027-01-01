@@ -22,7 +22,7 @@ a daily-use ROM.
 | Wi-Fi | Works | Modem and WLAN firmware boot through TrustZone; iOS joins networks (`modem=1 wifi=1`) |
 | Safari / WebKit | Works | Pages render on the GPU |
 | Speaker sound | Works | ADSP stream into the WCD937x codec and the two aw87559 amplifiers (patches 0142-0153); HackiOS's RedwoodAudio HAL plug-in with iOS's virtual audio device. Volume is limited on purpose (`spesvol`, default -12 dB) |
-| Video playback | Not working | YouTube and other video crash `mediaserverd` in the software H.264 decoder |
+| Video playback | Partly | H.264 720p plays at full speed in an app (AVPlayer, software decoder); Safari and YouTube not tested since |
 | Wallpapers | Partly | Most wallpapers show (patch 0151); the Earth wallpapers need Metal; some library thumbnails look wrong |
 | Metal | Partly (opt-in) | The interface (backboardd) renders through Metal: iOSPlus10's NegroniMetal plug-in, ios-flame's frontend and metal2vulkan over Turnip (Vulkan 1.3 with `TU_DEBUG=noconform`) on the A610, with the kernel's GPU host import (patches 0156-0161). Blur works; some glitches; still slow (cache maintenance per submission, being fixed). Only processes on the plug-in's allow-list get a device |
 | Microphone | Not tested | |

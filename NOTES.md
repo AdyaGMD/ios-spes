@@ -17,6 +17,26 @@
   the finished wallpaper in a texture and copy it in instead. Then: video in Safari/Photos, blur at quarter size (S9+ patch 0003), notes,
   play image (remove dev.spes.vtdecode and the TU_SPES_*/SPES_METAL_* env lines first).
 
+# Handoff 2027-01-01 (root b58, kernels 0194/0195)
+
+Observed (automatic runs, logs in research/loop; nobody has looked at the panel for these builds yet):
+- Root on the phone: b58 = Metal/GLES without debug logs, Geometry Dash tiled (`FD_MESA_DEBUG=gmem`), SpesVideo.app.
+  Its job dev.spes.appopen opens SpesVideo (not the game) by itself about 2.5 min into a boot, in play images too.
+- GPU time a submission at 1125x2436: swipes 31-34 -> 15-17 ms, Geometry Dash 17.6 -> 7.6 ms. From: kept wallpaper, luma
+  boost left out (after NamiOS), hidden fills dropped, colour tables at the source's size, no clear of unused attachments.
+- App Library background: fixed (b46), broken again in b54 (texture units of the small colour table), fixed in b56.
+- Real frame rate (`SWEET FB: pace`, all69 = 0194, run 53087769090): swipes 19-34 fps, Geometry Dash exactly 30 fps.
+- Video: SpesVideo plays 720p H.264 through AVPlayer at 30 of 30 fps, picture correct. Safari/YouTube not tested.
+- 0195 (all70, run 53089221889: frames may overlap): swipes 18-28 fps, no faster, and 13-60 frames per 5 s were counted as
+  "drawn while shown" (possible flicker; the counter itself is unproven). Prefer all69play until that is understood.
+- One PosterBoard crash (sig 10) in the all70 run.
+Guess: the processor side of a frame, not the GPU, now limits swipes. The `SWEET TR` events in the all70 log
+(spes-ios-graphics-all70-20270101-044608.txt) have not been read yet.
+
+Unfinished: read that trace; game at 60 fps; SpesVideo's web page (file and MSE in a WKWebView) is built, never run
+(install: research/batch14/edit-b59.sh); display pipe error value 0xff0001 unexplained; back to opening nothing by itself.
+CAUTION: a second Android phone (b4q) was attached on 2027-01-01. Check `adb shell getprop ro.product.device` before adb.
+
 # GPU pool kernel works, the scrolling frame draw by draw, App Library background black, 2027-01-01 (00:45)
 
 - USER REQUESTS, new: (1) opening the App Library turns the wallpaper black: fix it; (2) video playback, as the Mi 9T port has

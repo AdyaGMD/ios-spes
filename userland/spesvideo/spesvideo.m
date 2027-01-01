@@ -2,9 +2,12 @@
  * SpesVideo: plays clip.mp4 of its bundle over and over through AVPlayer and AVPlayerLayer, as an application does, and
  * says each second how it goes (log and /private/var/tmp/spesvideo.txt): the player's state and time, and the frames
  * that reached an AVPlayerItemVideoOutput, with one pixel of them, to tell moving pictures from black ones.
+ * Below it, web.html in a WKWebView plays the same clip as Safari does: from a file, then through Media Source
+ * Extensions (YouTube's way), whose states the page's title carries.
  */
 #import <AVFoundation/AVFoundation.h>
 #import <UIKit/UIKit.h>
+#import <WebKit/WebKit.h>
 
 static void
 say(NSString *line)
@@ -28,6 +31,7 @@ say(NSString *line)
 @end
 
 @interface AppDelegate : UIResponder <UIApplicationDelegate>
+@property (nonatomic, strong) WKWebView *web;
 @property (nonatomic, strong) UIWindow *window;
 @property (nonatomic, strong) AVQueuePlayer *player;
 @property (nonatomic, strong) AVPlayerLooper *looper;
@@ -52,6 +56,16 @@ say(NSString *line)
 	self.window.rootViewController = c;
 	PlayerView *v = [[PlayerView alloc] initWithFrame:CGRectMake(0, 120, c.view.bounds.size.width, c.view.bounds.size.width * 9 / 16)];
 	[c.view addSubview:v];
+	WKWebViewConfiguration *w = [WKWebViewConfiguration new];
+	w.allowsInlineMediaPlayback = YES;
+	w.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+	CGFloat top = 130 + c.view.bounds.size.width * 9 / 16;
+	self.web = [[WKWebView alloc] initWithFrame:CGRectMake(0, top, c.view.bounds.size.width, c.view.bounds.size.height - top - 40) configuration:w];
+	[c.view addSubview:self.web];
+	NSURL *page = [NSBundle.mainBundle URLForResource:@"web" withExtension:@"html"];
+	NSString *html = [NSString stringWithContentsOfURL:page encoding:NSUTF8StringEncoding error:NULL];
+	NSString *clip = [[NSData dataWithContentsOfURL:[NSBundle.mainBundle URLForResource:@"web" withExtension:@"mp4"]] base64EncodedStringWithOptions:0];
+	[self.web loadHTMLString:[html stringByReplacingOccurrencesOfString:@"CLIP" withString:clip] baseURL:[NSURL URLWithString:@"https://localhost/"]];
 	[self.window makeKeyAndVisible];
 
 	AVPlayerItem *item = [AVPlayerItem playerItemWithURL:[NSBundle.mainBundle URLForResource:@"clip" withExtension:@"mp4"]];
@@ -70,6 +84,7 @@ say(NSString *line)
 		    ((AVPlayerLayer *)v.layer).readyForDisplay, self->_ticks, self->_frames, self->_pixel,
 		    self.player.reasonForWaitingToPlay ?: @"", i.error ?: self.player.error ?: self.looper.error ?: (id)@""]);
 		self->_ticks = self->_frames = 0;
+		say([NSString stringWithFormat:@"      web: %@", self.web.title]);
 	}];
 	return YES;
 }

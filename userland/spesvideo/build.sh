@@ -4,8 +4,12 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd); out=$1; a=$out/SpesVideo.app; rm -rf "$a"; mkdir -p "$a"
 ffmpeg -loglevel error -y -f lavfi -i testsrc2=size=1280x720:rate=30:duration=12 -f lavfi -i "sine=frequency=330:duration=12,volume=0.15" \
   -c:v libx264 -profile:v high -level 3.1 -pix_fmt yuv420p -b:v 3M -g 30 -c:a aac -b:a 96k -movflags +faststart "$a/clip.mp4"
+# a fragmented copy for Media Source Extensions, and the page
+ffmpeg -loglevel error -y -i "$a/clip.mp4" -t 8 -vf scale=640:360 -c:v libx264 -profile:v main -level 3.0 -pix_fmt yuv420p -b:v 700k -g 30 -an \
+  -movflags +frag_keyframe+empty_moov+default_base_moof "$a/web.mp4"
+cp "$here/web.html" "$a/"
 xcrun -sdk iphoneos clang -fobjc-arc -O2 -Wall -target arm64-apple-ios15.0 "$here/spesvideo.m" -o "$a/SpesVideo" \
-  -framework UIKit -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework QuartzCore -framework Foundation
+  -framework UIKit -framework WebKit -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework QuartzCore -framework Foundation
 cat > "$a/Info.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
