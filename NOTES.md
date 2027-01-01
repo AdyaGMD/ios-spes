@@ -1,4 +1,42 @@
-# START HERE: handoff to the next agent, 2027-01-01 (13:06)
+# START HERE: handoff to the next agent, 2027-01-01 (13:45)
+
+Phone: root **b74-ycbcr-8bit-seed** (rollback: `tools/spes-root-sync.py rollback research/spes-b74-ycbcr-8bit-seed --write`), in OrangeFox
+recovery (`ro.product.device` == `spes`), running `shim/out/spes-ios-graphics-all71.img` (kernel `0196`, `spesubwc=1`, `spesauto=140`).
+Focus shifted to **speed** (video playback + whole-iOS GPU work) in **hands-free** loops; visual fixes and right-side volume slider parked/dropped.
+Full resolution only (`1125x2436`: lowering it is "cheating" to the user). Target 17 ms a frame.
+
+Observed (2027-01-01 speed runs `b71`–`b74`, logs in `research/loop/` and `research/loop/peek/peek-b{71,72,73,74}/`):
+- **`b71-sysmem-linear`** (`TU_DEBUG=noconform,noubwc,sysmem`, `TU_SPES_LINEAR=1`, `0007` `14/7/0`, `0008` `IoSurfaceYCbCr`):
+  - User test (`all71linplay.img`): scrambled images fixed except specific ones; purple gradient still there; videos still slow.
+  - Hands-free `all71.img`: `35.2–37.6 ms/frame` GPU (`mean ctc = 47.5 ms`), `wallpaper kept: used 25, state 3` (permanently disabled!).
+- **`b72-ycbcr-direct`** (`m2v/0006` zero-copy YCbCr direct read on `all71.img`, `shots-all71-b72.png` crisp):
+  - `wallpaper kept: used 975, state 2` -> **`18.6–19.5 ms/frame` GPU** (`mean ctc = 23.4 ms`, up to 64 frames in 5 s hitting 1 vsync).
+  - `tp-l1-miss 297.5 M / 1229.1 M = 24.2%`, `uche-mem-latency 20105 M`, `rb-stall-ccu 303.6 M`, `blended 1507.9 M`.
+  - Compare **`b64`** (`all71lin`, NO `TU_SPES_LINEAR=1`): `tp-l1-miss 95.5 M / 1043.8 M = 9.1%` (**3× lower**),
+    `uche-mem-latency 8025.6 M` (**2.5× lower**), `rb-stall-ccu 4.0 M` (**75× lower**), `blended 7845.7 M` (**5.2× more**), still **`18.2 ms/frame`**.
+- **`b73-vidbench`** (`all71.img`, confirmed `b72` Home Screen numbers; `spesvideo.txt` missed due to launch race):
+  - `wallpaper kept: used 961, state 2` -> **`18.1–19.0 ms/frame` GPU** (`mean ctc = 23.9 ms`, up to 68 frames hitting 1 vsync).
+- **`b74-ycbcr-8bit-seed`** (**current root**; `m2v/0006` zero-copy + 8-bit `R8G8B8A8_UNORM` + `frontend/0009` IOSurface seed-skip):
+  - `spesvideo.txt` (`SpesVideo.app` launched via `spesrun 60`/`70`): **AVPlayer played at 29–31 fps** (`ticks 58–60`) for seconds 1–11
+    with **crisp RGB color bars** (`shots-all71-b74.png`), then hit `AVFoundationErrorDomain -11819` at 12 s (`web: error 3 Media failed to decode`).
+  - During `SpesVideo` playback: **GPU worked `2.9 ms` (first 5 s, 44 dispatches) then `1.48–1.49 ms/frame` (`0 dispatches`, 174–197 frames/5 s)**.
+  - **Cache-flush storm found in `RedwoodGPU.cpp:1265` during `WebKit.GPU` / `SpesVideo`**:
+    `surfaces 7 new, 150 locked, 1077 by time; 0 KB of host pages of 4186704 KB` -> **`20,933 KB` out of the cache in `9,577 us` (9.6 ms/submission!)**.
+    `s->ownGPU` is only set when `s->creator == proc_selfpid()` on first `newBuffer` (`RedwoodGPU.cpp:1049-1052`), so surfaces created/unlocked
+    elsewhere get re-flushed in full every `GPU_PUSH_AGAIN_MS` (`50 ms`).
+  - Home Screen regression in `b74` (`35.6–37.0 ms/frame`, `mean ctc = 34.6 ms`): **`wallpaper cannot be kept` -> `gWall.state = 3`** permanently
+    disabled the wallpaper cache (`used 0, made 1, state 3`), doubling `3d-px` (1.3B -> 2.6B) and `blended` (1.5B -> 5.5B).
+  - Both `17,720 blits` (`35.6 ms`) and `692 blits` (`37.0 ms`) in `b74` took the same GPU time: the tiny non-clear `CP_BLIT` burst is NOT the main Home Screen cost.
+- **`m2v/0006-spes-ycbcr-direct.patch`** regenerated cleanly on top of `m2v/0001..0005` (6 files, +116/-20, 279 lines).
+
+Guesses / next steps (untested):
+- `frontend/0010`: don't permanently brick `gWall.state = 3` on a single failed `spesWallMake`; retry instead (saves ~18 ms/frame on Home Screen).
+- `m2v/0007`: add an 8-bit NV12 fast path in `ycbcr_convert.rs` (4-byte aligned `unit == 1`: 18 -> 3–5 word loads/pixel).
+- **`b75`**: test **removing `TU_SPES_LINEAR=1`** (`TU_DEBUG=noconform,noubwc,sysmem` only, keeping `0007` `14/7/0` + `spesubwc=1`) to recover the 3× TP L1 cache / 75× CCU stall win seen in `b64` vs `b72`.
+- Kernel `0197` (if needed after `b75`): fix `RedwoodGPU.cpp` `by time` 9.6 ms/submission cache flush storm on `WebKit.GPU` / video surfaces.
+- Note: `tools/spes-loop.py` line 55 calls `fastboot getvar product`; bypass it by calling `fastboot -s "$SER" boot IMAGE` directly.
+
+# Previous handoff, 2027-01-01 (13:06)
 
 Phone: root **b71-sysmem-linear** (rollback: `tools/spes-root-sync.py rollback research/spes-b71-sysmem-linear --write`), booting on
 `shim/out/spes-ios-graphics-all71linplay.img` (kernel `0196`, CI `53130791810`, commit `db1f862`, no `spesubwc`, **NO `spesauto=`**).

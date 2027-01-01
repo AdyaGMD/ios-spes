@@ -1,0 +1,43 @@
+spes: pass IOSurfaceGetSeed to metal2vulkan to skip redundant YCbCr compute conversions
+
+--- a/flame/phone/metal2/bridge/NativeMetalObjects.h
++++ b/flame/phone/metal2/bridge/NativeMetalObjects.h
+@@ -95,6 +95,7 @@
+ /* A texture over an IOSurface plane (planar marks IOSurfaceGetPlaneCount(surface) > 0; ycbcr may be NULL). */
+ NmbTexture *nmb_texture_new_on_iosurface(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row, bool planar,
+                                          const struct NmbSurfaceYCbCr *ycbcr);
++void nmb_texture_note_surface_seed(const NmbTexture *, uint32_t seed);
+ NmbTexture *nmb_texture_new_linear(NmbBuffer *, const struct NmbTextureDescriptor *, uint64_t offset, uint64_t bytes_per_row, uint64_t bytes_per_image);
+ /* whole: a view of every level and slice as format; else levels and slices are {start, count} and kind the view's texture type. */
+ NmbTexture *nmb_texture_new_view(NmbTexture *, uint64_t format, uint64_t kind, const uint64_t levels[2], const uint64_t slices[2], bool whole);
+--- a/flame/phone/metal2/bridge/NativeMetalObjects.rs
++++ b/flame/phone/metal2/bridge/NativeMetalObjects.rs
+@@ -812,6 +812,13 @@
+ }
+ 
+ #[unsafe(no_mangle)]
++pub extern "C" fn nmb_texture_note_surface_seed(texture: *const NmbTexture, seed: u32) {
++    if let Some(t) = unsafe { texture.as_ref() } {
++        t.0.note_surface_seed(seed);
++    }
++}
++
++#[unsafe(no_mangle)]
+ pub extern "C" fn nmb_texture_new_on_iosurface(buffer: *mut NmbBuffer, descriptor: *const NmbTextureDescriptor, offset: u64,
+                                                bytes_per_row: u64, planar: bool, ycbcr: *const NmbSurfaceYCbCr) -> *mut NmbTexture {
+     guard(std::ptr::null_mut(), || {
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -792,7 +792,11 @@
+   [_commandBuffer.resourceOwners addObject:twin];
+   [self check:nmb_encoder_set_texture(_handle,stage,twin.handle,(uint32_t)index) what:"setTexture"];return;
+  }
+- if(texture && [(NBTexture *)texture surface])[_commandBuffer.surfaces addObject:texture];
++ if(texture && [(NBTexture *)texture surface]) {
++  NBTexture *nt=(NBTexture *)texture;
++  [_commandBuffer.surfaces addObject:nt];
++  if(nt.descriptor.format>=500 && nt.descriptor.format<=545)nmb_texture_note_surface_seed(nt.handle,IOSurfaceGetSeed(nt.surface));
++ }
+  if(texture && (texture.usage&MTLTextureUsageShaderWrite))[_commandBuffer wroteTexture:texture];   // NegroniMetal: may be written
+  [self check:nmb_encoder_set_texture(_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"];
+ }
