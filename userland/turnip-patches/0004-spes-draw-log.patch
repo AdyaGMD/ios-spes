@@ -21,7 +21,16 @@ spes: TU_SPES_DRAW_LOG=FILE, a measurement: samples, blending and shader of ever
  /* For how many submissions we store renderpass stats. */
  #define MAX_HISTORY_LIFETIME 128
  
-@@ -571,9 +583,151 @@
+@@ -555,7 +567,7 @@
+    int store_linear, store_tiled, store_ubwc;
+    int tile, tile_draw;                       /* a tile, and a draw in it */
+ } spes_cost = {
+-   2100, 950, 290,  640, 580, 250,  700, 600, 300,  700, 600, 260,  8000, 150,
++   2100, 950, 290,  640, 580, 250,  700, 600, 300,  700, 600, 260,  8000, 3000,
+ };
+ static FILE *spes_log;
+ 
+@@ -571,8 +583,150 @@
     }
     if (log && *log)
        spes_log = fopen(log, "a");
@@ -51,7 +60,7 @@ spes: TU_SPES_DRAW_LOG=FILE, a measurement: samples, blending and shader of ever
 +   fprintf(spes_draws.file, "%s\n", line);
 +   fflush(spes_draws.file);
 +   return id;
-+}
+ }
 +
 +/*
 + * A measurement: one pass of 20 draws or more over a million pixels at a time, drawn in memory, with the sample count
@@ -83,7 +92,7 @@ spes: TU_SPES_DRAW_LOG=FILE, a measurement: samples, blending and shader of ever
 +   }
 +   if (spes_draws.state != SPES_RECORDING || spes_draws.cmd != cmd || spes_draws.n >= SPES_DRAWS)
 +      return;
-+
+ 
 +   const unsigned n = spes_draws.n;
 +   struct tu_cs *cs = &cmd->draw_cs;
 +   const uint64_t to = spes_draws.bo->iova + 64 * n + (before ? 0 : 32);
@@ -113,10 +122,10 @@ spes: TU_SPES_DRAW_LOG=FILE, a measurement: samples, blending and shader of ever
 +      spes_draws.draw[n].fb_read = fs->fb_read;
 +   }
 +   spes_draws.n++;
- }
- 
++}
++
 +/* At the end of a pass; true if it is being measured. */
- static bool
++static bool
 +spes_draws_end(const struct tu_cmd_buffer *cmd)
 +{
 +   static unsigned told;
@@ -169,11 +178,40 @@ spes: TU_SPES_DRAW_LOG=FILE, a measurement: samples, blending and shader of ever
 +   return false;
 +}
 +
-+static bool
+ static bool
  spes_use_bypass(const struct tu_cmd_buffer *cmd, bool known, uint32_t avg_samples)
  {
-    const struct tu_render_pass *pass = cmd->state.pass;
-@@ -674,6 +828,8 @@
+@@ -584,12 +738,15 @@
+    const uint64_t tiles = (uint64_t) tiling->tile_count.width * tiling->tile_count.height;
+    /* tiles without geometry are neither loaded nor stored if the hardware sorts the draws into tiles */
+    const uint64_t touched = tiling->binning && pass->has_cond_load_store ? MIN2(pixels, samples + samples / 4) : pixels;
++   char kinds[16] = "";
+    uint64_t sysmem = 0, gmem = 1000 * tiles * (spes_cost.tile + draws * spes_cost.tile_draw);
+ 
+    for (uint32_t i = 0; i < pass->attachment_count; i++) {
+       const struct tu_render_pass_attachment *att = &pass->attachments[i];
+       const struct tu_image *image = cmd->state.attachments[i]->image;
+       const unsigned kind = image->ubwc_enabled ? 2 : image->layout[0].tile_mode == TILE6_LINEAR ? 0 : 1;
++      if (i < sizeof(kinds) - 1)
++         kinds[i] = "ltu"[kind];
+       if (att->clear_mask)
+          sysmem += pixels * (&spes_cost.clear_linear)[kind];
+       if (att->load)
+@@ -601,11 +758,9 @@
+    }
+    if (spes_log) {
+       static uint32_t lines;
+-      const struct tu_image *first = pass->attachment_count ? cmd->state.attachments[0]->image : NULL;
+-      fprintf(spes_log, "%ux%u %s att %u draws %u samples %u%s tiles %u bin %d sysmem %u us gmem %u us -> %s\n",
++      fprintf(spes_log, "%ux%u %s draws %u samples %u%s tiles %u bin %d sysmem %u us gmem %u us -> %s\n",
+               cmd->state.render_area.extent.width, cmd->state.render_area.extent.height,
+-              !first ? "-" : first->ubwc_enabled ? "ubwc" : first->layout[0].tile_mode == TILE6_LINEAR ? "linear" : "tiled",
+-              pass->attachment_count, (unsigned) draws, (unsigned) samples, known ? "" : " guessed", (unsigned) tiles,
++              kinds, (unsigned) draws, (unsigned) samples, known ? "" : " guessed", (unsigned) tiles,
+               tiling->binning, (unsigned) (sysmem / 1000000), (unsigned) (gmem / 1000000), sysmem <= gmem ? "sysmem" : "gmem");
+       if (++lines % 64 == 0)
+          fflush(spes_log);
+@@ -674,6 +829,8 @@
     uint32_t avg_samples = 0;
     if (spes) {
        const bool known = get_history(at, renderpass_key, &avg_samples);

@@ -8,6 +8,15 @@
   2 MiB blocks; the census and hostPush used phystokv() on pool memory, which panics. Fixed in 0188.
 - 0187 (CI 53052217381) booted: all62p0, log 001308, root b29: no faults, 0 frames held back (was ~49). A real hang or panic
   reset has still not happened, so that part is untested.
+- 2027-01-01, compressed (UBWC) screen, IN PROGRESS: 0190 (CI 53066265032, commit 9217ebd -> xnu/out-0190, boot-arg spesubwc=1):
+  backboardd's two 1125x2436 screen surfaces report the row pitch 5056 (a mark) and hold Mesa's compressed layout (flags at 0, pitch
+  128; pixels at 81920, pitch 4608); VIG0 decodes them (UBWC 1.0, static 0x11f). Turnip 0005 knows the mark. Pictures of a
+  compressed screen: kernel sets kern.spes_shot, NegroniMetal blits the screen out and writes 60x133 points back (frontend 0004).
+  Why: scrolling = 35 ms in the main pass, 9.4 screens of pixels; blending into plain memory 6.5-7.6 ms a screen, into compressed
+  1.5-4.5 (vkbench). Sources: davinci drivers/iokit/fb_ubwc.h (MIT), NamiOS docs/learnings/ios16/{gmem,gpu}.md.
+- Same batch: frontend 0004 also holds back CoreAnimation's opaque fills and drops those a later opaque rectangle hides (3-4 screens,
+  ~8.5 ms a home frame; SPES_HIDDEN_FILLS=0 turns it off). Turnip: a draw replayed in a tile costs 3000 ns in the model, not 150.
+- Video: research/video/vtdecode (NamiOS phone/tools, MIT) + t720.mp4 answer whether iOS's software H.264 decoder works here (b36).
 - 0188 + 0189 (CI 53061249185, commit 6808ab2 -> xnu/out-0189): all63 (pool and large pages ON), log 20270101-003341: boots, no
   faults, 363 MB of buffers in the pool, small page mappings 2.7M -> 0.28M. Scrolling unchanged at 55.4-57.4 ms, game 20.2-21.3
   ms. So neither page tables nor TLB misses are the limit.
