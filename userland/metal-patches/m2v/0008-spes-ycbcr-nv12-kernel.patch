@@ -67,7 +67,7 @@ index 1b482b7..0665832 100644
 -        let kernel = device.owned_kernel(OwnedModule::YCbCrConvert(planes.codes.output))?;
 +        let nv12_fast = planes.codes.output == metal2vulkan::bind::YCbCrOutput::Converted
 +            && planes.codes.bytes == 1
-+            && planes.codes.per_unit() == 1
++            && !planes.codes.packed
 +            && planes.codes.bits == 8
 +            && ((planes.luma[0] | planes.luma[1] | planes.chroma[0] | planes.chroma[1]) & 3) == 0;
 +        let kernel = device.owned_kernel(if nv12_fast {
