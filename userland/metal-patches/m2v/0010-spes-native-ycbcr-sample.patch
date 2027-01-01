@@ -1,0 +1,36 @@
+diff --git a/crates/metal2vulkan/src/lower/sampler/linear.rs b/crates/metal2vulkan/src/lower/sampler/linear.rs
+index 299f424..e40a347 100644
+--- a/crates/metal2vulkan/src/lower/sampler/linear.rs
++++ b/crates/metal2vulkan/src/lower/sampler/linear.rs
+@@ -527,7 +527,15 @@ pub(super) fn select(
+     // for a slot under its YCbCr variant; on one that samples natively, the device's filter is the
+     // answer.
+     let metal_sampler = cx.profile.device_samples();
+-    if metal_sampler && !crate::lower::texture::ycbcr_texture(cx, image, shape)? {
++    let native_device = cx
++        .profile
++        .fields()
++        .enabled
++        .properties
++        .contains(&crate::device::requirements::VkProperty::DeviceSampling);
++    if metal_sampler
++        && (native_device || !crate::lower::texture::ycbcr_texture(cx, image, shape)?)
++    {
+         cx.families.sampler.metal_sampler = true;
+         return Ok(None);
+     }
+@@ -689,7 +697,13 @@ pub(super) fn filter_note(
+         }
+     }
+     let metal = cx.profile.device_samples();
+-    let device_metal = metal && !crate::lower::texture::ycbcr_slot(cx, image)?;
++    let native_device = cx
++        .profile
++        .fields()
++        .enabled
++        .properties
++        .contains(&crate::device::requirements::VkProperty::DeviceSampling);
++    let device_metal = metal && (native_device || !crate::lower::texture::ycbcr_slot(cx, image)?);
+     Ok((!device_metal).then_some(note))
+ }
+ 

@@ -1,4 +1,34 @@
-# START HERE: handoff to the next agent, 2027-01-01 (14:55)
+# START HERE: handoff to the next agent, 2027-01-01 (15:13)
+
+Phone: root **b82-native-ycbcr** (rollback: `tools/spes-root-sync.py rollback research/spes-b82-native-ycbcr --write`), in OrangeFox
+recovery (`ro.product.device` == `spes`), running **`shim/out/spes-ios-graphics-all72.img`** (kernel `0197` `trust-surface-seed`, `spesubwc=1`, `spesauto=140`).
+Focus: **speed** (video playback + whole-iOS GPU work) in **hands-free** loops; visual fixes and right-side volume slider parked/dropped.
+Full resolution only (`1125x2436`: lowering it is "cheating" to the user). Target 17 ms a frame.
+
+Observed (2027-01-01 speed breakthrough `b81`–`b82`, logs in `research/loop/` and `research/loop/peek/peek-b{81,82}/`):
+- **ROOT CAUSE OF SLOW VIDEO FOUND & FIXED (`m2v/0010-spes-native-ycbcr-sample.patch`)**:
+  - Disassembling `YCbCrConvertNv12` (`nv12_conv.spvasm`) showed only `316` SPIR-V lines (`0` `OpUDiv`, `0` `OpExtInst`, `0` `f16`, ~120 ALU/px) — NOT the `21B fs-alu` / `2.06B fs-alu16` bottleneck.
+  - Instead, `profile.rs:167-172` `device_samples()` returns `true` for BOTH `VkProperty::MetalSampler` and `VkProperty::DeviceSampling` (`SamplingPolicy::NativeDevice`).
+  - `crates/metal2vulkan/src/lower/sampler/linear.rs:529-534` and `691-693` checked `device_samples()` + `!ycbcr_texture()` / `!ycbcr_slot()`, so Turnip A610 (`DeviceSampling`) still compiled the software `YCbCr2048` bilinear + `f16` emulation variant into `backboardd`'s `fixed_frag_lph_cph` whenever a `fmt=500` texture was bound!
+  - Fix (`m2v/0010`, 14 lines): short-circuit `ycbcr_texture()`/`ycbcr_slot()` when `VkProperty::DeviceSampling` is enabled. All 38 `ycbcr` host unit tests passed.
+  - Built `NegroniMetal` SHA256 `43ed780da62840c353c188171cac635b844a59cb021554f92e66c859707fabbe`.
+- **`b81-unsafe`** (`all72.img`, `NEGRONIMETAL_POLICY=unsafe` single-variable test vs `b80`):
+  - `m2v policy unsafe` active, `0` crashes, Home Screen unchanged in appearance (`shots-all72-b81.png`).
+  - Home Screen (9 windows): `1,221 f in 45,367 ms (26.9 fps, 37.16 ms/f)`, `1-vsync 372 (30.5%)` vs `b80`'s `26.6 fps` / `28.0%` (`GPU min 16.32 ms`, mean `18.10 ms` incl. switcher) -> containment bounds checks are NOT the Home Screen bottleneck.
+  - `WKWebView` hit occasional launch race (`error 3`).
+- **`b82-native-ycbcr`** (**current root**; `all72.img`, `m2v/0010`, default `compositor` policy, fresh cache, `shots-all72-b82.png` crisp RGB on BOTH players!):
+  - **5.8× total / 12.5× `WKWebView` video speedup (simultaneous `AVPlayer` 720p + `WKWebView` 360p):**
+    - GPU time/frame: **`32.97 ms -> 5.47–5.67 ms`** (`b80` vs `b82` windows #8/#9; vs `3.29 ms` `AVPlayer`-only in `b77#9` -> `WKWebView` delta dropped **`29.68 -> 2.38 ms` = 12.5× faster!**).
+    - `SWEET FB: pace`: **`86–101 -> 265–277 frames / 5 s` (53.0–55.3 fps!)**, `1-vsync`: **`4–8 -> 230–258` (87–93% hitting 60 fps!!)**.
+    - `WKWebView` dropped frames: **`248/421 (58.9%) -> 0/241 (0.0%!)` for the first 12 s**, `27/413 (6.5%)` total (drops only after `switcher` started). `AVPlayer` locked **30 fps** (`ticks 58–60`).
+    - `fs-alu16`: **`2,061.1 M -> 0.0 M`** (100% eliminated!).
+    - `fs-alu`: **`21,032.9 M -> 4,531.7 M`** (while rendering **2.66× more frames** -> **12.3× less ALU/frame!**).
+    - `rb-busy`: **`3,524 M -> 1,176 M`**. `uche-read-sp`: **`5.8 M -> 1.8 M`** (while running **2× more `YCbCrConvertNv12` dispatches**: `146` dispatches, `525,600` groups = `12.3k uche-read-sp` & `~31M fs-alu` per `640x360` dispatch).
+    - Switcher window (`#10` vs `b80#9`): **`21.03 -> 17.59 ms`**, **`139 -> 173 f`**, `1-vsync` **`36 -> 105` (3× more 60 fps frames in switcher!)**.
+  - Home Screen (8 windows): `1,095 f`, `17.5–18.5 ms` GPU (`16.55–19.12 ms`) — still GPU-bound (`tp-l1-miss ~29%`, `uche-mem-latency ~338 cyc`).
+- **Next speed target**: push Home Screen from **`17.5 ms -> < 14 ms`** (solid 60 fps) — testing **`b83-ubwc-sysmem`** (`TU_DEBUG=noconform,sysmem` with `spesubwc=1`), then GMEM / `TU_SPES_TUNE`, and optimizing `YCbCrConvertNv12` for 1080p video!
+
+# Previous handoff, 2027-01-01 (14:55)
 
 Phone: root **b79-nv12-srgb** (rollback: `tools/spes-root-sync.py rollback research/spes-b79-nv12-srgb --write`), in OrangeFox
 recovery (`ro.product.device` == `spes`), running **`shim/out/spes-ios-graphics-all72.img`** (kernel `0197` `trust-surface-seed`, `spesubwc=1`, `spesauto=140`).
