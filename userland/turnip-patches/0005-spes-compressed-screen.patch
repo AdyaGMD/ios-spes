@@ -1,0 +1,63 @@
+spes: a surface with the kernel's pitch mark (xnu/patches/0190) is CoreAnimation's screen buffer: compressed.
+
+--- a/src/freedreno/vulkan/tu_image.cc
++++ b/src/freedreno/vulkan/tu_image.cc
+@@ -480,6 +480,23 @@
+                        uint64_t modifier, const VkSubresourceLayout *plane_layouts)
+ {
+    enum a6xx_tile_mode tile_mode = TILE6_3;
++
++   /* spes: the kernel marks CoreAnimation's screen buffers with this row pitch, which no plain surface of their size has
++    * (xnu/patches/0190, SPES_UBWC_*): their memory is compressed, and the display reads it so.
++    */
++   if (modifier == DRM_FORMAT_MOD_LINEAR && plane_layouts && plane_layouts[0].rowPitch == SPES_UBWC_TAG_PITCH &&
++       plane_layouts[0].offset == 0 && image->vk.extent.width == 1125 && image->vk.extent.height == 2436 &&
++       vk_format_get_blocksize(image->vk.format) == 4) {
++      static bool told;
++      modifier = DRM_FORMAT_MOD_QCOM_COMPRESSED;
++      plane_layouts = NULL;
++      image->force_linear_tile = false;
++      image->spes_screen = true;
++      if (!told) {
++         told = true;
++         fprintf(stderr, "SPES Turnip: screen surface used compressed, format %u usage %x\n", image->vk.format, image->vk.usage);
++      }
++   }
+ #if DETECT_OS_LINUX || DETECT_OS_BSD
+    image->vk.drm_format_mod = modifier;
+ #endif
+@@ -1091,6 +1108,15 @@
+       vk_find_struct(pLayout, SUBRESOURCE_HOST_MEMCPY_SIZE_EXT);
+    if (memcpy_size) {
+       memcpy_size->size = slice->size0;
++   }
++
++   if (image->spes_screen) {
++      /* as its maker described it */
++      pLayout->subresourceLayout.offset = 0;
++      pLayout->subresourceLayout.rowPitch = SPES_UBWC_TAG_PITCH;
++      pLayout->subresourceLayout.arrayPitch = 0;
++      pLayout->subresourceLayout.size = image->total_size;
++      return;
+    }
+ 
+    if (fdl_ubwc_enabled(layout, pSubresource->imageSubresource.mipLevel)) {
+--- a/src/freedreno/vulkan/tu_image.h
++++ b/src/freedreno/vulkan/tu_image.h
+@@ -27,6 +27,8 @@
+ #define tu_image_view_depth(iview, x) \
+    tu_fdl_view_depth(&iview->view, x)
+ 
++#define SPES_UBWC_TAG_PITCH 5056
++
+ struct tu_image
+ {
+    struct vk_image vk;
+@@ -45,6 +47,7 @@
+    struct fdl_lrz_layout lrz_layout;
+ 
+    bool ubwc_enabled;
++   bool spes_screen; /* a surface the display reads compressed */
+    bool force_linear_tile;
+    bool is_mutable;
+ };

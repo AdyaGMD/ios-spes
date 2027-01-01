@@ -1,0 +1,295 @@
+spes: CoreAnimation's screen buffers compressed (UBWC), read by the display pipe itself (boot-arg spesubwc=1)
+
+diff --git a/bsd/dev/spes_autotest.c b/bsd/dev/spes_autotest.c
+index 943a524..808467c 100644
+--- a/bsd/dev/spes_autotest.c
++++ b/bsd/dev/spes_autotest.c
+@@ -24,6 +24,7 @@
+ #include <sys/systm.h>
+ #include <sys/proc.h>
+ #include <sys/sysproto.h>
++#include <sys/sysctl.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+@@ -44,6 +45,32 @@ void spes_autotest_init(void);
+ extern void spes_ramoops_start(void);
+ /* SweetFramebuffer.cpp: the picture on the panel, small, into the log */
+ extern void sweet_fb_thumbnail(const char *tag);
++extern int sweet_fb_shot_wanted(void);
++extern void *sweet_fb_shot_buffer(size_t *size);
++extern void sweet_fb_shot_done(void);
++
++/* 0190: reads 1 while a picture of the (compressed) screen is wanted; the compositor writes its points. */
++static int
++spes_shot_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	size_t size;
++	void *to = sweet_fb_shot_buffer(&size);
++	int wanted = sweet_fb_shot_wanted(), error;
++
++	if (req->newptr == USER_ADDR_NULL) {
++		return SYSCTL_OUT(req, &wanted, sizeof(wanted));
++	}
++	if (!wanted || req->newlen != size) {
++		return EINVAL;
++	}
++	error = SYSCTL_IN(req, to, size);
++	if (error == 0) {
++		sweet_fb_shot_done();
++	}
++	return error;
++}
++SYSCTL_PROC(_kern, OID_AUTO, spes_shot, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, spes_shot_sysctl, "S", "");
+ 
+ #define AUTO_IMEM_PA            0x0c125000u
+ #define AUTO_IMEM_REASON        0x65cu
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index cafa218..23bb639 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -60,6 +60,17 @@ static AppleCLCD *gShotFB;              /* 0177: whose picture goes to the log *
+ #define SWEET_SSPP_OP_MODE      0x38
+ #define SWEET_SSPP_PIX_EXT      0x100
+ #define SWEET_SSPP_SCALER       0xa00
++/* 0190: a compressed (UBWC 1.0) source, as Linux dpu_hw_sspp.c sets it up; after davinci's drivers/iokit/fb_ubwc.h (MIT) */
++#define SWEET_SSPP_IMG_SIZE     0x04
++#define SWEET_SSPP_SRC1_ADDR    0x18
++#define SWEET_SSPP_SRC2_ADDR    0x1c
++#define SWEET_SSPP_SRC_YSTRIDE1 0x28
++#define SWEET_SSPP_UNPACK       0x34
++#define SWEET_SSPP_UBWC_STATIC  0x44
++#define SWEET_SSPP_FETCH_CONFIG 0x48
++#define SWEET_SSPP_UBWC_ERROR   0x138
++#define SWEET_MDSS_TOP          0x05e00000
++#define SWEET_MDSS_UBWC_STATIC  0x144
+ #define SWEET_CTL_FLUSH         0x18
+ #define SWEET_CTL_FLUSH_VIG0    0x20001 /* VIG0 + CTL: latched at the next vsync */
+ /*
+@@ -186,6 +197,9 @@ public:
+ 	IOMemoryMap  *fBlack;           /* a black panel frame in the scanout pool: display off is a flip */
+ 	uint64_t      fBlackPhys;
+ 	void          scanFrom(uint64_t pa, uint32_t stride, SweetSurface *s);
++	void          compressed(bool on);
++	bool          fUbwc;            /* what the pipe is set up for */
++	uint32_t      fPlain[9];        /* its registers for plain memory */
+ 	bool          directPresent(const uint8_t *rec, SweetSurface **surfaces);
+ 	void          thumbnail(const char *tag);
+ 	void          waitOffPanel(SweetSurface *s, uint32_t milliseconds);
+@@ -1208,6 +1222,16 @@ AppleCLCD::present(const uint8_t *rec, SweetSurface **surfaces)
+ 		IOLockUnlock(fLock);
+ 		return true;
+ 	}
++	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
++		if ((mask & (1u << layer)) && get32(rec, 0x54 + 4 * layer) != 0 && surfaces[layer] != NULL && surfaces[layer]->ubwc) {
++			static uint32_t dropped;
++			if (dropped++ < 8 || (dropped % 300) == 0) {
++				IOLog("SWEET FB: %u frames not shown: a compressed surface among the layers %#x cannot be copied\n", dropped, mask);
++			}
++			IOLockUnlock(fLock);
++			return true;
++		}
++	}
+ 	if (fEager) {
+ 		/* Copied into what the panel shows: right after a vsync, ahead of the scan, as before. */
+ 		AbsoluteTime limit;
+@@ -1408,6 +1432,16 @@ AppleCLCD::composeLayers(const uint8_t *rec, SweetSurface **surfaces)
+  */
+ #define SHOT_W 60
+ #define SHOT_H 133
++/*
++ * 0190: compressed pixels cannot be read here. The compositor's graphics layer sees kern.spes_shot at 1, has the GPU write
++ * the picture out plainly, and hands over these SHOT_W x SHOT_H points of it (userland/metal-patches/frontend/0005).
++ */
++static uint16_t gShotPixels[SHOT_W * SHOT_H];
++static volatile int gShotWanted;
++extern "C" int sweet_fb_shot_wanted(void) { return gShotWanted; }
++extern "C" void *sweet_fb_shot_buffer(size_t *size) { *size = sizeof(gShotPixels); return gShotPixels; }
++extern "C" void sweet_fb_shot_done(void) { __sync_synchronize(); gShotWanted = 0; }
++
+ void
+ AppleCLCD::thumbnail(const char *tag)
+ {
+@@ -1415,6 +1449,21 @@ AppleCLCD::thumbnail(const char *tag)
+ 	if (px == NULL) {
+ 		return;
+ 	}
++	bool given = false;
++	if (fUbwc) {
++		gShotWanted = 1;
++		for (int i = 0; i < 300 && gShotWanted; i++) {
++			IOSleep(10);
++		}
++		given = gShotWanted == 0;
++		gShotWanted = 0;
++		if (!given) {
++			IOLog("SPES SHOT %s: the compositor gave no picture\n", tag);
++			IOFree(px, SHOT_W * SHOT_H * 2);
++			return;
++		}
++		memcpy(px, gShotPixels, sizeof(gShotPixels));
++	}
+ 	IOLockLock(fLock);
+ 	SweetSurface *s = fDirect && fScanPhys != fBootSrc && fScanPhys != fBlackPhys ? fScanned[0] : NULL;
+ 	uintptr_t base = s != NULL ? s->kernelAddress() : 0;
+@@ -1425,7 +1474,7 @@ AppleCLCD::thumbnail(const char *tag)
+ 	} else {
+ 		base = fPixels;
+ 	}
+-	for (uint32_t y = 0; y < SHOT_H; y++) {
++	for (uint32_t y = 0; y < SHOT_H && !given; y++) {
+ 		for (uint32_t x = 0; x < SHOT_W; x++) {
+ 			uintptr_t at = base + (uintptr_t)(y * fHeight / SHOT_H + 6) * stride + (x * fWidth / SHOT_W + 8) * 4;
+ 			__asm__ volatile ("dc civac, %0; dsb sy" : : "r" (at) : "memory");
+@@ -1503,11 +1552,65 @@ AppleCLCD::enlarge(void)
+ 	IOLog("SWEET FB: %ux%u enlarged to %ux%u by the display pipe\n", fWidth, fHeight, fPanelW, fPanelH);
+ }
+ 
++/* With fLock held: the pipe's registers for a compressed source, or back. They take effect with the next flush. */
++void
++AppleCLCD::compressed(bool on)
++{
++	static const uint16_t regs[9] = { SWEET_SSPP_IMG_SIZE, SWEET_SSPP_SRC_XY, SWEET_SSPP_SRC1_ADDR, SWEET_SSPP_SRC2_ADDR,
++		SWEET_SSPP_SRC_YSTRIDE1, SWEET_SSPP_SRC_FORMAT, SWEET_SSPP_UNPACK, SWEET_SSPP_OP_MODE, SWEET_SSPP_FETCH_CONFIG };
++	static uint32_t plainStatic;
++
++	if (on == fUbwc) {
++		return;
++	}
++	fUbwc = on;
++	if (!on) {
++		for (uint32_t i = 0; i < 9; i++) {
++			fVig0[regs[i] / 4] = fPlain[i];
++		}
++		fVig0[SWEET_SSPP_UBWC_STATIC / 4] = plainStatic;
++		return;
++	}
++	for (uint32_t i = 0; i < 9; i++) {
++		fPlain[i] = fVig0[regs[i] / 4];
++	}
++	plainStatic = fVig0[SWEET_SSPP_UBWC_STATIC / 4];
++	/* DT: qcom,sde-ubwc-version 1.0, -static 0x11f, -swizzle 7, -highest-bank-bit 1. Fast clear only if the format has alpha. */
++	uint32_t alpha = (fPlain[5] >> 8) & 1, stat = (alpha << 31) | (1u << 8) | (1u << 4) | 1u, top = 0;
++	(void)PE_parse_boot_argn("spesubwcstat", &stat, sizeof(stat));
++	volatile uint32_t *mdss = (volatile uint32_t *)ml_io_map(SWEET_MDSS_TOP, 0x1000);
++	if (mdss != NULL) {
++		top = mdss[SWEET_MDSS_UBWC_STATIC / 4];
++		mdss[SWEET_MDSS_UBWC_STATIC / 4] = 0x11f;
++	}
++	fVig0[SWEET_SSPP_IMG_SIZE / 4] = (SPES_UBWC_HEIGHT << 16) | SPES_UBWC_WIDTH;
++	fVig0[SWEET_SSPP_SRC_XY / 4] = ((uint32_t)fOffY << 16) | (uint32_t)fOffX;
++	fVig0[SWEET_SSPP_SRC1_ADDR / 4] = 0;
++	fVig0[SWEET_SSPP_SRC_YSTRIDE1 / 4] = SPES_UBWC_FLAG_PITCH;
++	fVig0[SWEET_SSPP_SRC_FORMAT / 4] = (fPlain[5] & ~(3u << 30)) | (2u << 30);
++	fVig0[SWEET_SSPP_UNPACK / 4] = 0x03010002;              /* the GPU keeps compressed pixels as R, G, B, A */
++	fVig0[SWEET_SSPP_OP_MODE / 4] = fPlain[7] | 1u;         /* BWC_EN */
++	fVig0[SWEET_SSPP_FETCH_CONFIG / 4] = 0x87u | (1u << 18);
++	fVig0[SWEET_SSPP_UBWC_STATIC / 4] = stat;
++	static bool told;
++	if (!told) {
++		told = true;
++		IOLog("SWEET FB: compressed source on: image %#x xy %#x format %#x unpack %#x op %#x fetch %#x static %#x -> %#x, top %#x\n",
++		    fPlain[0], fPlain[1], fPlain[5], fPlain[6], fPlain[7], fPlain[8], plainStatic, stat, top);
++	}
++}
++
+ /* With fLock held. VIG0 fetches from pa at the next vsync; s (retained here) stays alive two flips. */
+ void
+ AppleCLCD::scanFrom(uint64_t pa, uint32_t stride, SweetSurface *s)
+ {
+ 	enlarge();
++	compressed(s != NULL && s->ubwc);
++	if (fUbwc) {
++		fVig0[SWEET_SSPP_SRC2_ADDR / 4] = (uint32_t)pa;         /* the flags */
++		pa += SPES_UBWC_PIXELS;
++		stride = SPES_UBWC_PITCH;
++	}
+ 	fVig0[SWEET_SSPP_SRC0_ADDR / 4] = (uint32_t)pa;
+ 	fVig0[SWEET_SSPP_SRC_YSTRIDE0 / 4] = stride;
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+@@ -1548,6 +1651,14 @@ AppleCLCD::directPresent(const uint8_t *rec, SweetSurface **surfaces)
+ 	    get32(a, 0) != 0 || get32(a, 4) != 0) {
+ 		return false;
+ 	}
++	if (s->ubwc) {          /* the pipe takes the window itself; nobody but the GPU writes there */
++		scanFrom(s->scanoutPhys, 0, s);
++		if (++fDirectFrames <= 4 || (fDirectFrames % 600) == 0) {
++			IOLog("SWEET FB: compressed frame %u shown from surface %u (%u copied so far), pipe errors %#x\n",
++			    fDirectFrames, s->id, fCopiedFrames, fVig0[SWEET_SSPP_UBWC_ERROR / 4]);
++		}
++		return true;
++	}
+ 	uint64_t window = (uint64_t)s->offset + (uint64_t)fOffY * s->bytesPerRow + (uint64_t)fOffX * 4;
+ 	uint64_t pa = s->scanoutPhys + window;
+ 	uintptr_t va = s->kernelAddress();
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 5eacb03..fce75cf 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -947,11 +947,24 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		int slot = (sweet_scanout_eligible(s) && s->allocSize <= SWEET_SCANOUT_SLOT) ? sweet_scanout_slot_take() : -1;
+ 		IOMemoryDescriptor *scan = NULL;
+ 		if (slot >= 0) {
++			static int ubwc = -1;
++			char maker[32] = "";
++			if (ubwc < 0) {
++				ubwc = 0;
++				(void)PE_parse_boot_argn("spesubwc", &ubwc, sizeof(ubwc));
++			}
++			proc_selfname(maker, sizeof(maker));
++			if (ubwc && s->width == SPES_UBWC_WIDTH && s->height == SPES_UBWC_HEIGHT && strcmp(maker, "backboardd") == 0) {
++				s->ubwc = true;
++				s->bytesPerRow = SPES_UBWC_TAG_PITCH;
++				s->allocSize = (uint32_t)round_page(SPES_UBWC_TAG_PITCH * SPES_UBWC_HEIGHT);
++			}
+ 			uint64_t pa = SWEET_SCANOUT_BASE + (uint64_t)slot * SWEET_SCANOUT_SLOT;
+ 			scan = IOMemoryDescriptor::withPhysicalAddress(pa, s->allocSize, kIODirectionInOut);
+ 			if (scan == NULL) {
+ 				sweet_scanout_slot_give(slot);
+ 				slot = -1;
++				s->ubwc = false;        /* (its rows stay long: harmless) */
+ 			} else {
+ 				s->memory = scan;
+ 				s->mapCache = kIOMapWriteCombineCache;
+@@ -971,7 +984,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		if (sweet_scanout_eligible(s) && scan_logged < 12) {
+ 			scan_logged++;
+ 			IOLog("SWEET SURF: screen surface %ux%u size %u: %s\n", s->width, s->height, s->allocSize,
+-			    slot >= 0 ? "scanout slot" : "no scanout slot free (copied by the processor)");
++			    s->ubwc ? "scanout slot, compressed" : slot >= 0 ? "scanout slot" : "no scanout slot free (copied by the processor)");
+ 		}
+ 		if (scan == NULL && (scan = SpesPoolMemory::with(s->allocSize, true)) != NULL) {        /* 0186 */
+ 			s->memory = scan;
+diff --git a/iokit/Kernel/arm/SweetSurface.h b/iokit/Kernel/arm/SweetSurface.h
+index 6fdc17b..1ff31f3 100644
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -48,6 +48,7 @@ public:
+ 	uint64_t                  scanoutPhys;  /* contiguous below 4 GiB: the MDP can scan it directly (0: no) */
+ 	int                       scanoutSlot;  /* its slot of the scanout pool, or -1 */
+ 	int                       creator;      /* pid that made it */
++	bool                      ubwc;         /* compressed by the GPU: SPES_UBWC_* below (0190) */
+ 	bool                      ownGPU;       /* its maker handed it to the GPU itself: it draws there, not here (0185) */
+ 
+ 	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
+@@ -82,6 +83,19 @@ mach_port_name_t sweet_surface_port_in_task(SweetSurface *surface, task_t task);
+ #define SWEET_SCANOUT_SLOTS     12
+ #define SWEET_SCANOUT_BLACK     11
+ 
++/*
++ * 0190 (boot-arg spesubwc=1): CoreAnimation's screen buffers in the GPU's compressed form, which the display pipe reads
++ * itself. Blending into them costs a third of what it does in plain memory (vkbench on spes). Mesa's layout (fdl6_layout,
++ * 1125x2436, 4 bytes): the flags first, 128 bytes a row of 4 lines, then the pixels. The row pitch such a surface reports is
++ * one no plain surface of that size has: by it Turnip knows (userland/turnip-patches/0005).
++ */
++#define SPES_UBWC_WIDTH         1125
++#define SPES_UBWC_HEIGHT        2436
++#define SPES_UBWC_TAG_PITCH     5056
++#define SPES_UBWC_PITCH         4608
++#define SPES_UBWC_FLAG_PITCH    128
++#define SPES_UBWC_PIXELS        81920
++
+ /* Screen size (logical) whose BGRA surfaces get contiguous memory for direct scanout; 0 = off. */
+ void sweet_scanout_set_geometry(uint32_t width, uint32_t height);
+ 

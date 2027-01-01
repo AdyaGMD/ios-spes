@@ -21,7 +21,7 @@ spes: TU_SPES_DRAW_LOG=FILE, a measurement: samples, blending and shader of ever
  /* For how many submissions we store renderpass stats. */
  #define MAX_HISTORY_LIFETIME 128
  
-@@ -571,8 +583,143 @@
+@@ -571,9 +583,151 @@
     }
     if (log && *log)
        spes_log = fopen(log, "a");
@@ -51,8 +51,8 @@ spes: TU_SPES_DRAW_LOG=FILE, a measurement: samples, blending and shader of ever
 +   fprintf(spes_draws.file, "%s\n", line);
 +   fflush(spes_draws.file);
 +   return id;
- }
- 
++}
++
 +/*
 + * A measurement: one pass of 20 draws or more over a million pixels at a time, drawn in memory, with the sample count
 + * written before and after each draw; printed 200 passes later, when the GPU is long done with it.
@@ -62,7 +62,7 @@ spes: TU_SPES_DRAW_LOG=FILE, a measurement: samples, blending and shader of ever
 +{
 +   if (!spes_draws.bo) {
 +      /* (a whole page of iOS) */
-+      const VkResult made = tu_bo_init_new(cmd->device, NULL, &spes_draws.bo, align(2 * 16 * SPES_DRAWS, 16384),
++      const VkResult made = tu_bo_init_new(cmd->device, NULL, &spes_draws.bo, align(64 * SPES_DRAWS, 16384),
 +                                           TU_BO_ALLOC_NO_FLAGS, "spes draws");
 +      const VkResult mapped = made == VK_SUCCESS ? tu_bo_map(cmd->device, spes_draws.bo, NULL) : made;
 +      fprintf(spes_draws.file, "buffer: made %d mapped %d\n", made, mapped);
@@ -86,10 +86,16 @@ spes: TU_SPES_DRAW_LOG=FILE, a measurement: samples, blending and shader of ever
 +
 +   const unsigned n = spes_draws.n;
 +   struct tu_cs *cs = &cmd->draw_cs;
++   const uint64_t to = spes_draws.bo->iova + 64 * n + (before ? 0 : 32);
 +   tu_cs_emit_regs(cs, A6XX_RB_SAMPLE_COUNT_CONTROL(.copy = true));
-+   tu_cs_emit_regs(cs, A6XX_RB_SAMPLE_COUNT_ADDR(.qword = spes_draws.bo->iova + 32 * n + (before ? 0 : 16)));
++   tu_cs_emit_regs(cs, A6XX_RB_SAMPLE_COUNT_ADDR(.qword = to));
 +   tu_cs_emit_pkt7(cs, CP_EVENT_WRITE, 1);
 +   tu_cs_emit(cs, ZPASS_DONE);
++   /* ... and the time, each draw alone */
++   tu_cs_emit_wfi(cs);
++   tu_cs_emit_pkt7(cs, CP_REG_TO_MEM, 3);
++   tu_cs_emit(cs, CP_REG_TO_MEM_0_REG(REG_A6XX_CP_ALWAYS_ON_COUNTER) | CP_REG_TO_MEM_0_CNT(2) | CP_REG_TO_MEM_0_64B);
++   tu_cs_emit_qw(cs, to + 16);
 +   if (before)
 +      return;
 +
@@ -107,10 +113,10 @@ spes: TU_SPES_DRAW_LOG=FILE, a measurement: samples, blending and shader of ever
 +      spes_draws.draw[n].fb_read = fs->fb_read;
 +   }
 +   spes_draws.n++;
-+}
-+
+ }
+ 
 +/* At the end of a pass; true if it is being measured. */
-+static bool
+ static bool
 +spes_draws_end(const struct tu_cmd_buffer *cmd)
 +{
 +   static unsigned told;
@@ -150,8 +156,9 @@ spes: TU_SPES_DRAW_LOG=FILE, a measurement: samples, blending and shader of ever
 +      const uint64_t *at = (const uint64_t *) spes_draws.bo->map;
 +      fprintf(spes_draws.file, "PASS %s draws %u\n", spes_draws.what, spes_draws.n);
 +      for (unsigned i = 0; i < spes_draws.n; i++) {
-+         fprintf(spes_draws.file, "%3u samples %8llu vertices %5u pipe %u fs %08x instrs %u alu %u tex %u+%u fbread %u\n", i,
-+                 (unsigned long long) (at[4 * i + 2] - at[4 * i]), spes_draws.draw[i].vertices, spes_draws.draw[i].pipe,
++         fprintf(spes_draws.file, "%3u us %6u samples %8llu vertices %5u pipe %u fs %08x instrs %u alu %u tex %u+%u fbread %u\n", i,
++                 (unsigned) ((at[8 * i + 6] - at[8 * i + 2]) * 10 / 192),
++                 (unsigned long long) (at[8 * i + 4] - at[8 * i]), spes_draws.draw[i].vertices, spes_draws.draw[i].pipe,
 +                 spes_draws.draw[i].fs, spes_draws.draw[i].instrs, spes_draws.draw[i].alu,
 +                 spes_draws.draw[i].tex, spes_draws.draw[i].prefetch, spes_draws.draw[i].fb_read);
 +      }
@@ -162,10 +169,11 @@ spes: TU_SPES_DRAW_LOG=FILE, a measurement: samples, blending and shader of ever
 +   return false;
 +}
 +
- static bool
++static bool
  spes_use_bypass(const struct tu_cmd_buffer *cmd, bool known, uint32_t avg_samples)
  {
-@@ -674,6 +821,8 @@
+    const struct tu_render_pass *pass = cmd->state.pass;
+@@ -674,6 +828,8 @@
     uint32_t avg_samples = 0;
     if (spes) {
        const bool known = get_history(at, renderpass_key, &avg_samples);
