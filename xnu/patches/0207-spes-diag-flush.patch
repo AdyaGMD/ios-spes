@@ -1,0 +1,54 @@
+spes diag: add ufslogms boot-arg for fast UFS console log flushes and flush on display on
+
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -822,6 +822,7 @@ static char sweet_log_ring[SWEET_LOG_SIZE];
+ static uint64_t _Atomic sweet_log_total;
+ static int sweet_log_chan;
+ static uint32_t sweet_log_secs = SWEET_LOG_SECS;
++static uint32_t sweet_log_ms;
+ static uint64_t _Atomic sweet_log_flushed;
+ 
+ /*
+@@ -920,7 +921,8 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 	printf("SWEET LOG: console log to the last %u KiB of the partition (block 0x%llx)\n",
+ 	    SWEET_LOG_BLOCKS * UFS_BLOCK >> 10, base);
+ 	for (;;) {
+-		(void)tsleep(&sweet_log_chan, PZERO, "sweetlog", hz * (int)sweet_log_secs);
++		int ticks = sweet_log_ms ? MAX(1, (hz * (int)sweet_log_ms) / 1000) : hz * (int)sweet_log_secs;
++		(void)tsleep(&sweet_log_chan, PZERO, "sweetlog", ticks);
+ 		uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
+ 		if (total == flushed) {
+ 			continue;
+@@ -986,6 +988,13 @@ sweet_log_start(void)
+ 	if (sweet_log_secs == 0 || sweet_log_secs > 60) {
+ 		sweet_log_secs = SWEET_LOG_SECS;
+ 	}
++	PE_parse_boot_argn("ufslogms", &sweet_log_ms, sizeof(sweet_log_ms));
++	if (sweet_log_ms != 0 && (sweet_log_ms < 10 || sweet_log_ms > 10000)) {
++		sweet_log_ms = 50;
++	}
++	if (sweet_log_ms != 0) {
++		printf("SWEET LOG: fast flush interval %u ms\n", sweet_log_ms);
++	}
+ 	if (kernel_thread_start(sweet_log_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -100,4 +100,5 @@
+ extern "C" uint32_t redwood_gpu_last(void);
+ extern "C" uint32_t redwood_gpu_completed(void);
+ extern "C" void redwood_gpu_ring(uint32_t *rptr, uint32_t *tail);
++extern "C" bool sweet_log_flush_now(void);
+ extern "C" void spes_modem_init(void);  /* iokit/Kernel/arm/SpesModem.cpp (boot-arg modem=1) */
+@@ -1620,6 +1621,7 @@
+ 			}
+ 			IOLockUnlock(fFB->fLock);
+ 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
++			(void)sweet_log_flush_now();
+ 			if (changed && fFB->fDsi != NULL) {
+ 				fFB->setPanelOn(!off);
+ 			}
