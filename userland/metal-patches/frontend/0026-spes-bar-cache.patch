@@ -1,0 +1,98 @@
+spes: SPES_BAR_CACHE=1 refreshes the portrait Home Indicator bar blur/luma chain (448x64 -> 64x64 -> 64x64 -> 448x64 + 512x32) once every 15 frames while keeping the real bar drawn every frame.
+
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -633,6 +633,8 @@
+  id __unsafe_unretained spesBgSrc,spesBgT1,spesBgT2,spesBgT3,spesBgT4,spesBgCand;
+  uint64_t spesBgCandHash;
+  size_t spesBgCandCount;
++ bool spesPBarTry,spesPBarSkip;
++ id __unsafe_unretained spesPBarT1,spesPBarT2,spesPBarT3,spesPBarT4;
+ }
+ @property(nonatomic) NmbCommandBuffer *handle;
+ @property(nonatomic,strong) NBQueue *queue;
+@@ -957,8 +959,13 @@
+ static std::atomic<uint64_t> gSpesSmall{0},gSpesSmallNot{0};
+ static bool spesBgCacheOn() {
+  static const bool on=[]{const char *v=getenv("SPES_BG_CACHE");return v && *v=='1' && !strcmp(getprogname(),"backboardd");}();
++ return on;
++}
++static bool spesBarCacheOn() {
++ static const bool on=[]{const char *v=getenv("SPES_BAR_CACHE");return v && *v=='1' && !strcmp(getprogname(),"backboardd");}();
+  return on;
+ }
++static std::atomic<uint64_t> gPBarSkip{0},gPBarRefresh{0},gPBarFrame{0};
+ static struct {
+  bool valid;
+  uint64_t hash,streak,hits,misses,smallHits,aborts,cool;
+@@ -1077,6 +1084,33 @@
+  _scissor=savedSc;_scissorSet=savedScSet;_viewport=savedVp;_viewportSet=savedVpSet;
+  [self spesApply:_now];
+ }
++- (bool)spesPBarTrack:(const SpesDraw &)d {
++ if(!spesBarCacheOn())return false;
++ NBCommandBuffer *cb=self.commandBuffer;
++ const bool m448=(_spesW==448 && _spesH==64);
++ const bool m64=(_spesW==64 && _spesH==64);
++ const bool m512=(_spesW==512 && _spesH==32);
++ if(!m448 && !m64 && !m512)return false;
++ id t3=_now.texture[3];
++ const char *name=(_pipeline && _pipeline.spesName)?_pipeline.spesName.UTF8String:"";
++ if(m448 && !cb->spesPBarSkip && !cb->spesPBarTry && t3 && [(NBTexture *)t3 width]==1125 && [(NBTexture *)t3 height]==2436 && [(NBTexture *)t3 surface]) {
++  cb->spesPBarTry=true;
++  const uint64_t f=gPBarFrame.fetch_add(1,std::memory_order_relaxed);
++  if((f%15)!=0) {
++   cb->spesPBarSkip=true;cb->spesPBarT1=_spesC0Tex;_spesDrop=true;gPBarSkip++;return true;
++  }
++  gPBarRefresh++;return false;
++ }
++ if(!cb->spesPBarSkip)return false;
++ if(m448 && _spesC0Tex==cb->spesPBarT1){_spesDrop=true;return true;}
++ if(m448 && t3==cb->spesPBarT1 && strstr(name,"home_affordance_base")){cb->spesPBarT2=_spesC0Tex;_spesDrop=true;return true;}
++ if(m64 && !t3 && (cb->spesPBarT2 || cb->spesPBarT3))return true;
++ if(m64 && t3==cb->spesPBarT2 && strstr(name,"downsample_8")){cb->spesPBarT3=_spesC0Tex;_spesDrop=true;return true;}
++ if(m64 && t3==cb->spesPBarT3 && strstr(name,"narrow_blur_23")){cb->spesPBarT4=_spesC0Tex;_spesDrop=true;return true;}
++ if(m448 && t3==cb->spesPBarT4 && strstr(name,"narrow_blur_23")){_spesDrop=true;return true;}
++ if(m512 && t3==cb->spesPBarT1){_spesDrop=true;return true;}
++ return false;
++}
+ - (bool)spesBgTrackBlur:(const SpesDraw &)d {
+  if(!spesBgCacheOn())return false;
+  NBCommandBuffer *cb=self.commandBuffer;
+@@ -1416,7 +1450,7 @@
+  _wallHolding=!_wallGoal.empty();
+  static uint64_t passes=0;
+  if(++passes%1500==0)NBLOG(@"native-metal: wallpaper kept: used %llu, broken off %llu, made %llu, state %d; small colour tables %llu, not %llu; fills held %llu hidden %llu loadskip %llu",(unsigned long long)gWall.used,(unsigned long long)gWall.broken,(unsigned long long)gWall.made,gWall.state,(unsigned long long)gSpesSmall.load(),(unsigned long long)gSpesSmallNot.load(),(unsigned long long)gSpesHeld.load(),(unsigned long long)gSpesHidden.load(),(unsigned long long)gSpesLoadSkip.load());
+- if(passes%1500==0)NBLOG(@"native-metal: spes diag: nobox %llu noinst %llu bardrop %llu lazyskip %llu c1skip %llu c1u %llu c1o %llu c1e %llu c1ns %llu a2z %llu h0 %llu bg %llu/%llu/%llu/%llu",(unsigned long long)gSpesNoBox.load(),(unsigned long long)gSpesNoInst.load(),(unsigned long long)gSpesBarDrop.load(),(unsigned long long)gSpesLazySkip.load(),(unsigned long long)gSpesC1Skip.load(),(unsigned long long)gSpesC1Unused.load(),(unsigned long long)gSpesC1Other.load(),(unsigned long long)gSpesC1Esc.load(),(unsigned long long)gSpesC1NoSc.load(),(unsigned long long)gSpesA2Zero.load(),(unsigned long long)gSpesHoldZero.load(),(unsigned long long)gBgCache.hits,(unsigned long long)gBgCache.misses,(unsigned long long)gBgCache.smallHits,(unsigned long long)gBgCache.aborts);
++ if(passes%1500==0)NBLOG(@"native-metal: spes diag: nobox %llu noinst %llu bardrop %llu lazyskip %llu c1skip %llu c1u %llu c1o %llu c1e %llu c1ns %llu a2z %llu h0 %llu bg %llu/%llu/%llu/%llu pbar %llu/%llu",(unsigned long long)gSpesNoBox.load(),(unsigned long long)gSpesNoInst.load(),(unsigned long long)gSpesBarDrop.load(),(unsigned long long)gSpesLazySkip.load(),(unsigned long long)gSpesC1Skip.load(),(unsigned long long)gSpesC1Unused.load(),(unsigned long long)gSpesC1Other.load(),(unsigned long long)gSpesC1Esc.load(),(unsigned long long)gSpesC1NoSc.load(),(unsigned long long)gSpesA2Zero.load(),(unsigned long long)gSpesHoldZero.load(),(unsigned long long)gBgCache.hits,(unsigned long long)gBgCache.misses,(unsigned long long)gBgCache.smallHits,(unsigned long long)gBgCache.aborts,(unsigned long long)gPBarSkip.load(),(unsigned long long)gPBarRefresh.load());
+ }
+ - (void)spesNoteSecond:(NBRenderPipeline *)p scissor:(MTLScissorRect)sc scissorSet:(BOOL)scSet {
+  if(!p || !p.spesSecond)return;
+@@ -1746,6 +1780,7 @@
+   if(b==0 && i==1 && _bgHeld.size()<64){_bgHeld.push_back(SpesWallDraw{SpesDraw{t,s,n,nil,MTLIndexTypeUInt16,0,0},_now});return;}
+   [self spesBgFlush];
+  }
++ if([self spesPBarTrack:SpesDraw{t,s,n,nil,MTLIndexTypeUInt16,0,0}])return;
+  if([self spesBgTrackBlur:SpesDraw{t,s,n,nil,MTLIndexTypeUInt16,0,0}])return;
+  if(spesFastBar() && _again && _now.texture[3] && spesIsBarTex(_now.texture[3].width,_now.texture[3].height)){gSpesLazySkip++;return;}
+  if(_spesLazy && ![self spesMaterialize])return;
+@@ -1774,6 +1809,7 @@
+   if(bi==0 && i==1 && _bgHeld.size()<64 && [(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer.resourceOwners addObject:b];_bgHeld.push_back(SpesWallDraw{SpesDraw{t,0,n,(NBBuffer *)b,k,o,v},_now});return;}
+   [self spesBgFlush];
+  }
++ if([self spesPBarTrack:SpesDraw{t,0,n,[(id)b isKindOfClass:[NBBuffer class]]?(NBBuffer *)b:nil,k,o,v}])return;
+  if([self spesBgTrackBlur:SpesDraw{t,0,n,[(id)b isKindOfClass:[NBBuffer class]]?(NBBuffer *)b:nil,k,o,v}])return;
+  if(spesFastBar() && _again && _now.texture[3] && spesIsBarTex(_now.texture[3].width,_now.texture[3].height)){gSpesLazySkip++;return;}
+  if(_spesLazy && ![self spesMaterialize])return;
+@@ -2086,6 +2122,11 @@
+  if(spesWallOn() && c0 && d.colorAttachments[1].texture && c0.width==1125 && c0.height==2436 && c0.pixelFormat==MTLPixelFormatBGRA8Unorm && [(NBTexture *)c0 surface]) {
+   [spes spesWallOpen];
+  }
++ if(spesBarCacheOn() && c0 && d.colorAttachments[1].texture && c0.pixelFormat==MTLPixelFormatBGRA8Unorm && ![(NBTexture *)c0 surface] &&
++    ((c0.width==448 && c0.height==64 && (!spesPBarTry || spesPBarSkip)) ||
++     (spesPBarSkip && ((c0.width==64 && c0.height==64) || (c0.width==512 && c0.height==32))))) {
++  spes->_spesLazy=true;spes->_again=true;spes.commandBuffer=self;return (id<MTLRenderCommandEncoder>)spes;
++ }
+  if(spesBgCacheOn() && c0 && d.colorAttachments[1].texture && c0.pixelFormat==MTLPixelFormatBGRA8Unorm && ![(NBTexture *)c0 surface] && (spesBgSkip || spesBgCand) &&
+     ((c0.width==284 && c0.height==611)||(c0.width==76 && c0.height==158)||(c0.width==288 && c0.height==615))) {
+   spes->_again=true;
