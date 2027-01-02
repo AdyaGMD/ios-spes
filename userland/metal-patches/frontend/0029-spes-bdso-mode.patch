@@ -1,0 +1,45 @@
+spes: SPES_BDSO_MODE={1,2} env-gated probe to measure cost and visual impact of Home Screen Bdso/IsrcM0/IsrcM1 draws.
+
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -1028,6 +1028,24 @@
+   return true;
+  }
+  return false;
++}
++static int spesBdsoMode() {
++ static const int m=[]{const char *v=getenv("SPES_BDSO_MODE");return (v && !strcmp(getprogname(),"backboardd"))?atoi(v):0;}();
++ return m;
++}
++static bool spesSkipBdso(NBRenderPipeline *p) {
++ const int m=spesBdsoMode();
++ if(!m || !p || !p.spesName)return false;
++ const char *s=p.spesName.UTF8String;
++ if(!s)return false;
++ const bool hit=(m>=1 && (!strncmp(s,"PBGRAXm_TimgBdsoA2Xhfn_Isrc ",28) || !strncmp(s,"PBGRAXm_TcimBdsoA2Xhf_Ialp ",27))) ||
++                (m>=2 && (!strncmp(s,"PBGRAXm_TimgA2S1Xhf_IsrcM0 ",27) || !strncmp(s,"PBGRAXm_TbdsA2Xhf_Isup_IsrcM1 ",30)));
++ if(hit) {
++  static std::atomic<uint64_t> n{0};
++  const uint64_t k=++n;
++  if(k<=4 || k%500==0)NBLOG(@"native-metal: spes bdso skipped %llu (%s)",(unsigned long long)k,s);
++ }
++ return hit;
+ }
+ @interface NBRenderEncoder : NBEncoder {
+  @public
+@@ -1857,6 +1875,7 @@
+  if(![self drawAllowed])return;
+  if(_pipeline.spesLuma && spesNoLuma())return;
+  if(spesBvcmMode()==1 && spesIsAppLibBvcm(_pipeline))return;
++ if(spesBdsoMode() && spesSkipBdso(_pipeline))return;
+  [self spesSum:SpesDraw{t,s,n,nil,MTLIndexTypeUInt16,0,0}];
+  if([self spesWall:SpesDraw{t,s,n,nil,MTLIndexTypeUInt16,0,0} instances:b?0:i])return;
+  if([self spesHold:SpesDraw{t,s,n,nil,MTLIndexTypeUInt16,0,0} instances:b?0:i])return;
+@@ -1890,6 +1909,7 @@
+  if(![self drawAllowed])return;
+  if(_pipeline.spesLuma && spesNoLuma())return;
+  if(spesBvcmMode()==1 && spesIsAppLibBvcm(_pipeline))return;
++ if(spesBdsoMode() && spesSkipBdso(_pipeline))return;
+  [self spesSum:SpesDraw{t,0,n,(NBBuffer *)b,k,o,v}];
+  if([self spesWall:SpesDraw{t,0,n,(NBBuffer *)b,k,o,v} instances:bi?0:i])return;
+  if([self spesHold:SpesDraw{t,0,n,(NBBuffer *)b,k,o,v} instances:bi?0:i])return;
