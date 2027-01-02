@@ -1,0 +1,47 @@
+=== src/compiler/air/nir_air.h (lines 458-470) ===
+ */
+struct air_sampler_state air_decode_sampler_state(uint64_t word);
+
+/* -- the translator --------------------------------------------------------- */
+
+struct air_constant_value {
+   unsigned index;     /* the function constant's index */
+   const char *name;   /* optional name from !air.function_constants (NULL if unnamed) */
+   uint64_t bits;      /* its value, as the bits of its type */
+   uint64_t bits_hi;   /* bits 64..127 of a value of up to 128 bits (a 4 x 32 bit vector: RenderBox's
+                        * `_shader_state` uint4), zero otherwise */
+
+   /*
+
+=== src/compiler/air/air_to_nir.c (lines 1308-1338) ===
+   }
+   const struct air_named_md *n = named_md(m, "air.function_constants");
+   unsigned num = 0;
+   if (n && n->num_ops) {
+      *out = rzalloc_array(mem_ctx, struct air_constant_value, n->num_ops);
+      for (unsigned i = 0; i < n->num_ops; i++) {
+         const struct air_md *node = n->ops[i];
+         const char *name = NULL;
+         for (unsigned k = 1; k < (node ? node->num_ops : 0); k++) {
+            const char *str = md_str(node, k);
+            if (str) {
+               name = str;
+               continue;
+            }
+            uint64_t idx;
+            if (md_int(node, k, &idx)) {
+               (*out)[num].index = idx;
+               (*out)[num].name = name ? ralloc_strdup(mem_ctx, name) : NULL;
+               num++;
+               break;
+            }
+         }
+      }
+   }
+   ralloc_free(ctx);
+   return num;
+}
+
+/* -- the interface ------------------------------------------------------ */
+
+/* AIR's names for what NIR calls system values */

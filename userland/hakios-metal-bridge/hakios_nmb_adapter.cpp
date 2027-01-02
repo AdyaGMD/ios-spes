@@ -31,6 +31,7 @@
 #include <deque>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <unistd.h>
 #include <map>
 #include <memory>
@@ -56,6 +57,29 @@ void setErr(const std::string& s) {
 }
 
 extern "C" void sm2_logs(const char *s);
+extern "C" void native_bridge_metal_set_surface_hook(void (*hook)(const void *, uint64_t, uint32_t));
+
+struct PendingSurface { uint64_t bytes; uint32_t id; };
+std::mutex gPendingSurfLock;
+std::map<uintptr_t, PendingSurface> gPendingSurfaces;
+
+void hmNoteSurface(const void* base, uint64_t bytes, uint32_t surfaceId) {
+    if (!base || !surfaceId) return;
+    std::lock_guard<std::mutex> lock(gPendingSurfLock);
+    gPendingSurfaces[uintptr_t(base)] = PendingSurface{bytes, surfaceId};
+}
+
+uint32_t hmTakeSurface(const void* base, uint64_t bytes) {
+    if (!base) return 0;
+    std::lock_guard<std::mutex> lock(gPendingSurfLock);
+    auto it = gPendingSurfaces.find(uintptr_t(base));
+    if (it == gPendingSurfaces.end()) return 0;
+    uint32_t id = it->second.id;
+    uint64_t notedBytes = it->second.bytes;
+    gPendingSurfaces.erase(it);
+    if (bytes > notedBytes && notedBytes != 0) return 0;
+    return id;
+}
 
 // Log first N diagnostics directly to NMTL log (/dev/console + metal.log)
 void hmLog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -63,30 +87,9 @@ void hmLog(const char* fmt, ...) {
     char buf[512];
     va_list ap;
     va_start(ap, fmt);
-    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     sm2_logs(buf);
-    if (n > 0) {
-        static std::atomic<int> tfd{-2};
-        int fd = tfd.load(std::memory_order_relaxed);
-        if (fd == -2) {
-            int f = open("/private/var/db/negronimetal/hmtrace.log", O_WRONLY | O_APPEND | O_CREAT, 0666);
-            int expected = -2;
-            if (tfd.compare_exchange_strong(expected, f)) fd = f;
-            else { if (f >= 0) close(f); fd = expected; }
-        }
-        if (fd >= 0) {
-            static std::atomic<int> tcnt{0};
-            if (tcnt.fetch_add(1, std::memory_order_relaxed) < 250) {
-                char line[520];
-                int m = std::min(n, int(sizeof(buf)) - 1);
-                memcpy(line, buf, m);
-                line[m] = '\n';
-                write(fd, line, size_t(m + 1));
-                fsync(fd);
-            }
-        }
-    }
 }
 
 template <typename T>
@@ -106,27 +109,30 @@ size_t copyStr(const std::string& s, char* out, size_t size) {
     return s.size();
 }
 
-std::atomic<int> gAfter13{-1};
-void trace13(const char* tag, uint64_t a = 0, uint64_t b = 0) {
-    int n = gAfter13.load();
-    if (n >= 0 && n < 25) {
-        gAfter13++;
-        hmLog("hm-trace13[%d]: %s a=%llu b=%llu", n, tag, (unsigned long long)a, (unsigned long long)b);
-    }
-}
-
 bool envBool(const char* name, bool dflt) {
     const char* v = getenv(name);
     if (!v || !*v) return dflt;
     return v[0] != '0' && v[0] != 'n' && v[0] != 'N' && v[0] != 'f' && v[0] != 'F';
 }
 
+int envInt(const char* name, int dflt) {
+    const char* v = getenv(name);
+    return (v && *v) ? atoi(v) : dflt;
+}
+
 bool gmemEnabled() {
-    // On spes Adreno 610 (132 KiB GMEM), sysmem beat GMEM 3x on 1125x2436 (4.26 ms vs 12.77 ms).
-    // Default sysmem; A/B test with SPES_HM_GMEM=1.
     static const bool on = envBool("SPES_HM_GMEM", false);
     return on;
 }
+bool gmemTuned() { static const bool on = envBool("SPES_HM_GMEM_TUNED", false); return on; }
+bool gmemClear2d() { static const bool on = envBool("SPES_HM_GMEM_CLEAR2D", false); return on; }
+int gmemBinning() { static const int v = envInt("SPES_HM_GMEM_BINNING", 0); return v; }
+bool gmemSkipEmpty() { static const bool on = envBool("SPES_HM_GMEM_SKIP_EMPTY", false); return on; }
+bool gmemTileWfi() { static const bool on = envBool("SPES_HM_GMEM_TILE_WFI", true); return on; }
+int gmemMinDraws() { static const int v = envInt("SPES_HM_GMEM_MIN_DRAWS", 0); return v; }
+bool fetchLean() { static const bool on = envBool("SPES_HM_FETCH_LEAN", false); return on; }
+int overlapDraws() { static const int v = envInt("SPES_HM_OVERLAP", 0); return v; }
+int passSyncLevel() { static const int v = envInt("SPES_HM_PASS_SYNC", 0); return v; }
 
 // --- Static A610 device answer table ------------------------------------------------------------
 
@@ -236,6 +242,7 @@ std::shared_ptr<CompiledStage> getNullFsStage(std::string* why) {
 // Convert Metal MTLDataType + raw bytes into hakios-metal FunctionConstant
 bool fillFunctionConstant(const NmbConstant& c, FunctionConstant* out) {
     out->index = uint32_t(c.index);
+    out->name = (c.name && c.name[0]) ? c.name : "";
     out->bits = 0;
     out->bitsHi = 0;
     if (!c.bytes || c.length == 0) return true;
@@ -300,6 +307,7 @@ struct NmbBuffer {
     NmbDevice* dev = nullptr;
     std::shared_ptr<Buffer> buf;
     bool noCopy = false;
+    uint32_t surfaceId = 0;
     uint64_t origOffset = 0;  // sub-page offset if pointer wasn't page-aligned
     uint64_t logicalLen = 0;
 };
@@ -313,13 +321,108 @@ struct NmbHeap {
     std::mutex lock;
 };
 
+struct NmbYCbCrState {
+    std::shared_ptr<Buffer> srcBuf;
+    uint64_t lumaOff = 0;
+    uint32_t lumaRow = 0;
+    uint64_t chromaOff = 0;
+    uint32_t chromaRow = 0;
+    uint32_t w = 0;
+    uint32_t h = 0;
+    uint32_t matrix = 1;  // 1=BT.601, 2=BT.709
+    bool full = true;
+    bool converted = false;
+    std::mutex lock;
+};
+
 struct NmbTexture {
     NmbDevice* dev = nullptr;
     std::shared_ptr<Texture> tex;
     NmbTextureDescriptor desc{};
     uint32_t surfaceSeed = 0;
     bool ubwcTagged = false;
+    std::unique_ptr<NmbYCbCrState> ycbcr;
 };
+
+inline uint8_t clampU8(int32_t v) { return v < 0 ? 0 : (v > 255 ? 255 : uint8_t(v)); }
+
+// Fast fixed-point BT.601/BT.709 NV12 ('420f'/'420v') -> RGBA8 conversion matching HakiosMetalCA/c_api.cpp.
+// Writes directly into the destination Texture's WC mapping (two luma rows per chroma row).
+void convertYCbCrToRgba(NmbTexture* t) {
+    if (!t || !t->ycbcr || !t->tex) return;
+    NmbYCbCrState& y = *t->ycbcr;
+    const uint8_t* srcBase = static_cast<const uint8_t*>(y.srcBuf ? y.srcBuf->contents() : nullptr);
+    uint8_t* dstBase = static_cast<uint8_t*>(t->tex->contents());
+    if (!srcBase || !dstBase || y.w == 0 || y.h == 0) return;
+    const uint64_t srcLen = y.srcBuf->length();
+    const uint32_t cw = (y.w + 1) / 2, ch = (y.h + 1) / 2;
+    if (y.lumaOff + uint64_t(y.lumaRow) * (y.h - 1) + y.w > srcLen) return;
+    if (y.chromaOff + uint64_t(y.chromaRow) * (ch - 1) + uint64_t(cw) * 2 > srcLen) return;
+
+    const TextureLevel L0 = t->tex->level(0);
+    const uint64_t dstPitch = L0.pitch;
+    const double kr = y.matrix == 2 ? 0.2126 : 0.299;
+    const double kb = y.matrix == 2 ? 0.0722 : 0.114;
+    const double kg = 1.0 - kr - kb;
+    const double one = 65536.0;
+    const double cs = (y.full ? 1.0 : 255.0 / 224.0) * one;
+    const int32_t ys = int32_t(std::lround((y.full ? 1.0 : 255.0 / 219.0) * one));
+    const int32_t rcr = int32_t(std::lround(2.0 * (1.0 - kr) * cs));
+    const int32_t bcb = int32_t(std::lround(2.0 * (1.0 - kb) * cs));
+    const int32_t gcr = int32_t(std::lround(2.0 * (1.0 - kr) * kr / kg * cs));
+    const int32_t gcb = int32_t(std::lround(2.0 * (1.0 - kb) * kb / kg * cs));
+    const int32_t base = 32768 - (y.full ? 0 : 16 * ys);
+
+    const uint8_t* lumaPlane = srcBase + y.lumaOff;
+    const uint8_t* chromaPlane = srcBase + y.chromaOff;
+    for (uint32_t j = 0; j < y.h; j += 2) {
+        const uint8_t* cl = chromaPlane + uint64_t(std::min(j / 2, ch - 1)) * y.chromaRow;
+        const uint32_t two = std::min<uint32_t>(2, y.h - j);
+        const uint8_t* yl0 = lumaPlane + uint64_t(j) * y.lumaRow;
+        const uint8_t* yl1 = two > 1 ? lumaPlane + uint64_t(j + 1) * y.lumaRow : nullptr;
+        uint8_t* d0 = dstBase + uint64_t(j) * dstPitch;
+        uint8_t* d1 = two > 1 ? dstBase + uint64_t(j + 1) * dstPitch : nullptr;
+        for (uint32_t p = 0; p < cw; p++) {
+            const uint32_t i = p * 2;
+            const int32_t cb = int32_t(cl[i]) - 128;
+            const int32_t cr = int32_t(cl[i + 1]) - 128;
+            const int32_t rc = base + rcr * cr;
+            const int32_t gc = base - gcr * cr - gcb * cb;
+            const int32_t bc = base + bcb * cb;
+            {
+                const int32_t yv = int32_t(yl0[i]) * ys;
+                d0[4 * i + 0] = clampU8((yv + rc) >> 16);
+                d0[4 * i + 1] = clampU8((yv + gc) >> 16);
+                d0[4 * i + 2] = clampU8((yv + bc) >> 16);
+                d0[4 * i + 3] = 255;
+            }
+            if (i + 1 < y.w) {
+                const int32_t yv = int32_t(yl0[i + 1]) * ys;
+                d0[4 * i + 4] = clampU8((yv + rc) >> 16);
+                d0[4 * i + 5] = clampU8((yv + gc) >> 16);
+                d0[4 * i + 6] = clampU8((yv + bc) >> 16);
+                d0[4 * i + 7] = 255;
+            }
+            if (yl1) {
+                {
+                    const int32_t yv = int32_t(yl1[i]) * ys;
+                    d1[4 * i + 0] = clampU8((yv + rc) >> 16);
+                    d1[4 * i + 1] = clampU8((yv + gc) >> 16);
+                    d1[4 * i + 2] = clampU8((yv + bc) >> 16);
+                    d1[4 * i + 3] = 255;
+                }
+                if (i + 1 < y.w) {
+                    const int32_t yv = int32_t(yl1[i + 1]) * ys;
+                    d1[4 * i + 4] = clampU8((yv + rc) >> 16);
+                    d1[4 * i + 5] = clampU8((yv + gc) >> 16);
+                    d1[4 * i + 6] = clampU8((yv + bc) >> 16);
+                    d1[4 * i + 7] = 255;
+                }
+            }
+        }
+    }
+    y.converted = true;
+}
 
 struct NmbLibrary {
     NmbDevice* dev = nullptr;
@@ -619,8 +722,10 @@ NmbDevice* nmb_device_open(const char*, const char* cache) {
         dev->cacheDir = cache;
         setenv("HAKIOS_METAL_CACHE", cache, 0);
     }
-    fprintf(stderr, "hakios-metal-bridge: opened chip 0x%llx gmem=%d\n",
-            (unsigned long long)chip, int(gmemEnabled()));
+    hmLog("hm-bridge: opened chip 0x%llx gmem=%d tuned=%d clear2d=%d bin=%d skipEmpty=%d tileWfi=%d minDraws=%d fetchLean=%d overlap=%d passSync=%d",
+          (unsigned long long)chip, int(gmemEnabled()), int(gmemTuned()), int(gmemClear2d()), gmemBinning(),
+          int(gmemSkipEmpty()), int(gmemTileWfi()), gmemMinDraws(), int(fetchLean()), overlapDraws(), passSyncLevel());
+    native_bridge_metal_set_surface_hook(hmNoteSurface);
     return dev;
 }
 
@@ -687,7 +792,6 @@ const char* nmb_device_answer_selector(size_t index, uint32_t* kind) {
 
 bool nmb_device_answer(const NmbDevice*, const char* selector, uint64_t arg, uint64_t* out) {
     if (!selector || !out) return false;
-    trace13(selector, arg, 0);
     if (!strcmp(selector, "supportsFamily:")) {
         // Matches NativeMetalObjects.rs TARGET_FAMILIES: Apple1..Apple3, Common1..Common2
         *out = (arg == 1001 || arg == 1002 || arg == 1003 || arg == 3001 || arg == 3002) ? 1 : 0;
@@ -727,7 +831,6 @@ size_t nmb_device_family_waivers(const NmbDevice*, char* out, size_t size) {
 }
 
 uint64_t nmb_device_linear_bytes_per_row(const NmbDevice*, uint64_t format, uint64_t width) {
-    trace13("linear_bpr", format, width);
     const FormatInfo* fi = nullptr;
     if (!isValidPixelFormat(format, &fi) || width == 0) {
         hmLog("hm-bridge: linear_bpr=0 fmt=%llu w=%llu", (unsigned long long)format, (unsigned long long)width);
@@ -740,14 +843,13 @@ uint64_t nmb_device_linear_bytes_per_row(const NmbDevice*, uint64_t format, uint
 // --- Binary Archives (stub) ---------------------------------------------------------------------
 
 NmbBinaryArchive* nmb_binary_archive_new(NmbDevice* d, const char* path) {
-    trace13("binarch_new", path ? 1 : 0, 0);
     if (!d) return nullptr;
     auto* a = new NmbBinaryArchive();
     a->dev = d;
     if (path) a->path = path;
     return a;
 }
-void nmb_binary_archive_release(NmbBinaryArchive* a) { trace13("binarch_rel", 0, 0); delete a; }
+void nmb_binary_archive_release(NmbBinaryArchive* a) { delete a; }
 bool nmb_binary_archive_serialize(NmbBinaryArchive*, const char*) { return true; }
 bool nmb_binary_archive_add_render(NmbBinaryArchive*, const struct NmbRenderPipelineDescriptor*) { return true; }
 bool nmb_binary_archive_add_compute(NmbBinaryArchive*, NmbFunction*) { return true; }
@@ -757,8 +859,6 @@ bool nmb_binary_archive_add_compute_descriptor(NmbBinaryArchive*, const struct N
 
 NmbBuffer* nmb_buffer_new(NmbDevice* d, uint64_t length, uint64_t, const void* bytes) {
     if (!d) return fail<NmbBuffer>("null device");
-    if (length >= (1ull << 20)) hmLog("hm-bridge: buf_new BIG len=%llu", (unsigned long long)length);
-    trace13("buf_new", length, 0);
     std::string why;
     auto buf = newAppBuffer(*d->gpu, length ? length : 16, &why);
     if (!buf) return fail<NmbBuffer>(why);
@@ -772,14 +872,39 @@ NmbBuffer* nmb_buffer_new(NmbDevice* d, uint64_t length, uint64_t, const void* b
 
 NmbBuffer* nmb_buffer_new_no_copy(NmbDevice* d, void* pointer, uint64_t length, uint64_t) {
     if (!d || !pointer || !length) return fail<NmbBuffer>("invalid no-copy buffer args");
-    trace13("no_copy", length, uintptr_t(pointer));
+    const uint32_t surfId = hmTakeSurface(pointer, length);
+    if (surfId != 0) {
+        SurfaceInfo si{};
+        int err = 0;
+        auto bo = d->gpu->surfaceBo(surfId, &si, &err);
+        if (bo) {
+            auto* nb = new NmbBuffer();
+            nb->dev = d;
+            nb->buf = std::make_shared<Buffer>(std::move(bo), si.size);
+            nb->noCopy = true;
+            nb->surfaceId = surfId;
+            nb->origOffset = 0;
+            nb->logicalLen = std::min<uint64_t>(length, si.size);
+            static std::atomic<int> sbc{0};
+            int id = ++sbc;
+            if (id <= 8 || si.width >= 1000)
+                hmLog("hm-bridge: surf_bo #%d id=%u %ux%u bpr=%u fmt=%08x size=%llu",
+                      id, surfId, si.width, si.height, si.rowBytes, si.pixelFormat,
+                      (unsigned long long)si.size);
+            return nb;
+        }
+        hmLog("hm-bridge: surf_bo FAIL id=%u errno=%d", surfId, err);
+        if (err != ENOSYS) {
+            // Do NOT fall through to kRedwoodUserptr for kernel-owned IOSurfaces (scanout slots
+            // are outside XNU's physmap and phystokv panics inside hostPush).
+            return fail<NmbBuffer>("kRedwoodSurface failed id=" + std::to_string(surfId) + " errno=" + std::to_string(err));
+        }
+    }
     const uint64_t page = 16384;
     const uintptr_t addr = uintptr_t(pointer);
     const uintptr_t base = addr & ~(page - 1);
     const uint64_t off = uint64_t(addr - base);
     const uint64_t span = (off + length + page - 1) & ~(page - 1);
-    static std::atomic<int> ulog_pre{0};
-    if (ulog_pre++ < 10) hmLog("hm-trace: userptr BEGIN #%d ptr=%p len=%llu span=%llu", ulog_pre.load(), pointer, (unsigned long long)length, (unsigned long long)span);
     int err = 0;
     auto bo = d->gpu->userptrBo(reinterpret_cast<void*>(base), span, false, &err);
     if (!bo) {
@@ -793,14 +918,10 @@ NmbBuffer* nmb_buffer_new_no_copy(NmbDevice* d, void* pointer, uint64_t length, 
     nb->noCopy = true;
     nb->origOffset = off;
     nb->logicalLen = length;
-    static std::atomic<int> ncp{0};
-    int cid = ++ncp;
-    if (cid <= 8) hmLog("hm-bridge: no_copy #%d ptr=%p len=%llu -> span=%llu off=%llu",
-                        cid, pointer, (unsigned long long)length, (unsigned long long)span, (unsigned long long)off);
     return nb;
 }
 
-void nmb_buffer_release(NmbBuffer* b) { trace13("buf_rel", b ? b->logicalLen : 0, 0); delete b; }
+void nmb_buffer_release(NmbBuffer* b) { delete b; }
 void* nmb_buffer_contents(const NmbBuffer* b) {
     if (!b || !b->buf) return nullptr;
     return static_cast<uint8_t*>(b->buf->contents()) + b->origOffset;
@@ -864,28 +985,15 @@ NmbTexture* nmb_texture_new(NmbDevice* d, const struct NmbTextureDescriptor* td)
     }
     auto* nt = new NmbTexture();
     nt->dev = d; nt->tex = std::move(tex); nt->desc = *td;
-    static std::atomic<int> tn{0};
-    int tid = ++tn;
-    if (tid <= 25) hmLog("hm-bridge: tex_new #%d fmt=%llu %llux%llu lv=%llu t=%llu",
-                         tid, (unsigned long long)td->format, (unsigned long long)td->width, (unsigned long long)td->height,
-                         (unsigned long long)td->levels, (unsigned long long)td->type);
-    if (tid == 13) gAfter13.store(0);
-    else trace13("tex_new", td->format, td->width);
     return nt;
 }
 
 NmbTexture* nmb_texture_new_on_buffer(NmbBuffer* b, const struct NmbTextureDescriptor* td, uint64_t offset, uint64_t bytes_per_row, bool) {
     if (!b || !td) return fail<NmbTexture>("null buffer/desc");
-    trace13("overBuf", td->format, td->width);
     const uint64_t bpr = bytes_per_row & 0x7fffffffull;
     const bool isSpesUbwc = (bytes_per_row & 0x80000000ull) != 0 ||
                             (bpr == 5056 && td->width == 1125 && td->height == 2436) ||
                             (bpr == 10432 && td->width == 2436 && td->height == 1125);
-    static std::atomic<int> ob_pre{0};
-    if (ob_pre++ < 12) hmLog("hm-trace: overBuf BEGIN #%d ubwc=%d fmt=%llu %llux%llu off=%llu bpr=%llu",
-                             ob_pre.load(), int(isSpesUbwc), (unsigned long long)td->format,
-                             (unsigned long long)td->width, (unsigned long long)td->height,
-                             (unsigned long long)offset, (unsigned long long)bpr);
     TextureDesc desc = toTextureDesc(*td);
     std::string why;
     auto tex = isSpesUbwc
@@ -899,12 +1007,12 @@ NmbTexture* nmb_texture_new_on_buffer(NmbBuffer* b, const struct NmbTextureDescr
     }
     auto* nt = new NmbTexture();
     nt->dev = b->dev; nt->tex = std::move(tex); nt->desc = *td; nt->ubwcTagged = isSpesUbwc;
-    static std::atomic<int> ob{0};
-    int obid = ++ob;
-    if (obid <= 12 || td->width >= 1000) {
-        hmLog("hm-bridge: overBuf #%d ok fmt=%llu %llux%llu bpr=%llu ubwc=%d",
-              obid, (unsigned long long)td->format, (unsigned long long)td->width, (unsigned long long)td->height,
-              (unsigned long long)bpr, int(isSpesUbwc));
+    if (isSpesUbwc) {
+        static std::atomic<int> ob{0};
+        if (ob++ < 8)
+            hmLog("hm-bridge: overBuf ubwc fmt=%llu %llux%llu bpr=%llu",
+                  (unsigned long long)td->format, (unsigned long long)td->width, (unsigned long long)td->height,
+                  (unsigned long long)bpr);
     }
     return nt;
 }
@@ -912,35 +1020,71 @@ NmbTexture* nmb_texture_new_on_buffer(NmbBuffer* b, const struct NmbTextureDescr
 NmbTexture* nmb_texture_new_on_iosurface(NmbBuffer* b, const struct NmbTextureDescriptor* td, uint64_t offset, uint64_t bytes_per_row,
                                          bool, const struct NmbSurfaceYCbCr* ycbcr) {
     if (!b || !td) return fail<NmbTexture>("null buffer/desc");
-    const uint64_t bpr = bytes_per_row & 0x7fffffffull;
     if (ycbcr && td->format == 500) {
-        // YCbCr8_420_2P: overBuffer handles single-plane; Stage 5 wires full two-plane wrapSurface
-        TextureDesc desc = toTextureDesc(*td);
-        desc.format = PixelFormat::kYCbCr8_420_2P;
+        // CoreAnimation's iOS 16.7 shader expects converted RGB from MTLPixelFormatYCBCR8_420_2P (500),
+        // matching HakiosMetalCA.m's RGBA8 backing updated on IOSurface seed changes.
+        TextureDesc desc{};
+        desc.type = TextureType::k2D;
+        desc.format = PixelFormat::kRGBA8Unorm;
+        desc.width = uint32_t(td->width);
+        desc.height = uint32_t(td->height);
+        desc.depth = 1;
+        desc.mipLevels = 1;
+        desc.samples = 1;
+        desc.usage = kTextureUsageRead;
         std::string why;
-        auto tex = Texture::overBuffer(b->buf, b->origOffset + offset, bpr, desc, &why);
-        if (tex) {
-            auto* nt = new NmbTexture();
-            nt->dev = b->dev; nt->tex = std::move(tex); nt->desc = *td;
-            return nt;
+        auto tex = Texture::make(*b->dev->gpu, desc, &why);
+        if (!tex) {
+            static std::atomic<int> ylog{0};
+            if (ylog++ < 8) hmLog("hm-bridge: ycbcr rgba8 alloc fail %llux%llu: %s",
+                                  (unsigned long long)td->width, (unsigned long long)td->height, why.c_str());
+            return fail<NmbTexture>(why);
         }
-        return fail<NmbTexture>(why);
+        auto* nt = new NmbTexture();
+        nt->dev = b->dev;
+        nt->tex = std::move(tex);
+        nt->desc = *td;
+        auto ys = std::make_unique<NmbYCbCrState>();
+        ys->srcBuf = b->buf;
+        ys->lumaOff = b->origOffset + offset;
+        ys->lumaRow = uint32_t(bytes_per_row & 0x7fffffffull);
+        ys->chromaOff = b->origOffset + ycbcr->chroma_offset;
+        ys->chromaRow = uint32_t(ycbcr->chroma_bytes_per_row);
+        ys->w = uint32_t(td->width);
+        ys->h = uint32_t(td->height);
+        ys->matrix = (ycbcr->matrix == 2) ? 2 : (ycbcr->matrix == 1 ? 1 : (td->height >= 720 ? 2 : 1));
+        ys->full = ycbcr->pixel_format != 0x34323076u;  // '420v' = video range, else full range
+        nt->ycbcr = std::move(ys);
+        convertYCbCrToRgba(nt);
+        static std::atomic<int> yok{0};
+        if (yok++ < 4) hmLog("hm-bridge: ycbcr rgba8 ok id=%u %ux%u lumaRow=%u chromaRow=%u mat=%u full=%d",
+                             b->surfaceId, nt->ycbcr->w, nt->ycbcr->h, nt->ycbcr->lumaRow, nt->ycbcr->chromaRow,
+                             nt->ycbcr->matrix, int(nt->ycbcr->full));
+        return nt;
     }
     return nmb_texture_new_on_buffer(b, td, offset, bytes_per_row, true);
 }
 
 void nmb_texture_note_surface_seed(const NmbTexture* t, uint32_t seed) {
-    if (t) const_cast<NmbTexture*>(t)->surfaceSeed = seed;
+    if (!t) return;
+    auto* mt = const_cast<NmbTexture*>(t);
+    if (mt->ycbcr) {
+        std::lock_guard<std::mutex> g(mt->ycbcr->lock);
+        if (!mt->ycbcr->converted || mt->surfaceSeed != seed) {
+            mt->surfaceSeed = seed;
+            convertYCbCrToRgba(mt);
+        }
+        return;
+    }
+    mt->surfaceSeed = seed;
 }
 
 NmbTexture* nmb_texture_new_linear(NmbBuffer* b, const struct NmbTextureDescriptor* td, uint64_t offset, uint64_t bytes_per_row, uint64_t) {
-    trace13("tex_linear", td ? td->format : 0, bytes_per_row);
     return nmb_texture_new_on_buffer(b, td, offset, bytes_per_row, false);
 }
 
 NmbTexture* nmb_texture_new_view(NmbTexture* parent, uint64_t format, uint64_t kind, const uint64_t levels[2], const uint64_t slices[2], bool whole) {
     if (!parent || !parent->tex) return fail<NmbTexture>("null parent texture");
-    trace13("tex_view", format, kind);
     uint32_t bl = whole ? 0 : uint32_t(levels ? levels[0] : 0);
     uint32_t nl = whole ? parent->tex->levels() : uint32_t(levels ? levels[1] : 1);
     uint32_t bs = whole ? 0 : uint32_t(slices ? slices[0] : 0);
@@ -961,7 +1105,7 @@ NmbTexture* nmb_texture_new_view(NmbTexture* parent, uint64_t format, uint64_t k
 }
 
 uint64_t nmb_texture_set_purgeable_state(const NmbTexture*, uint64_t state) { return state ? state : 2; }
-void nmb_texture_release(NmbTexture* t) { trace13("tex_rel", t ? t->desc.format : 0, 0); delete t; }
+void nmb_texture_release(NmbTexture* t) { delete t; }
 
 void nmb_texture_describe(const NmbTexture* t, struct NmbTextureDescriptor* out) {
     if (t && out) *out = t->desc;
@@ -970,7 +1114,6 @@ void nmb_texture_describe(const NmbTexture* t, struct NmbTextureDescriptor* out)
 bool nmb_texture_replace(NmbTexture* t, const uint64_t region[6], uint64_t level, uint64_t slice, const void* bytes,
                          uint64_t bytes_per_row, uint64_t bytes_per_image, uint64_t) {
     if (!t || !t->tex || !region || !bytes) return false;
-    trace13("tex_replace", t->desc.format, region[3]);
     std::string why;
     bool ok = (region[5] > 1 || slice > 0)
                   ? t->tex->replaceSlices(uint32_t(level), uint32_t(region[0]), uint32_t(region[1]), uint32_t(slice + region[2]),
@@ -989,7 +1132,6 @@ bool nmb_texture_replace(NmbTexture* t, const uint64_t region[6], uint64_t level
 bool nmb_texture_get_bytes(const NmbTexture* t, void* bytes, uint64_t bytes_per_row, uint64_t bytes_per_image, uint64_t,
                            const uint64_t region[6], uint64_t level, uint64_t slice) {
     if (!t || !t->tex || !region || !bytes) return false;
-    trace13("tex_replace", t->desc.format, region[3]);
     std::string why;
     bool ok = (region[5] > 1 || slice > 0)
                   ? t->tex->readSlices(uint32_t(level), uint32_t(region[0]), uint32_t(region[1]), uint32_t(slice + region[2]),
@@ -1008,7 +1150,6 @@ NmbLibrary* nmb_library_new(NmbDevice* d, const void* bytes, size_t length, bool
     int lid = ++lbn;
     const uint8_t* p8 = static_cast<const uint8_t*>(bytes);
     uint32_t m0 = length >= 4 ? (uint32_t(p8[0]) << 24 | uint32_t(p8[1]) << 16 | uint32_t(p8[2]) << 8 | p8[3]) : 0;
-    trace13("lib_new", length, air ? 1 : 0);
     auto* lib = new NmbLibrary();
     lib->dev = d;
     lib->data.assign(p8, p8 + length);
@@ -1020,43 +1161,26 @@ NmbLibrary* nmb_library_new(NmbDevice* d, const void* bytes, size_t length, bool
             delete lib;
             return fail<NmbLibrary>("metallib parse failed: " + why);
         }
-        size_t maxName = 0;
         for (const auto& f : lib->parsed.functions()) {
             lib->names.push_back(f.name);
-            maxName = std::max(maxName, f.name.size());
-        }
-        if (lid <= 8) {
-            hmLog("hm-bridge: lib #%d len=%zu magic=0x%08x fns=%zu maxName=%zu n0=%s n1=%s n2=%s",
-                  lid, length, m0, lib->names.size(), maxName,
-                  lib->names.size() > 0 ? lib->names[0].c_str() : "-",
-                  lib->names.size() > 1 ? lib->names[1].c_str() : "-",
-                  lib->names.size() > 2 ? lib->names[2].c_str() : "-");
         }
     } else {
         lib->names.push_back("main");
-        if (lid <= 8) hmLog("hm-bridge: lib #%d len=%zu BARE AIR", lid, length);
     }
     return lib;
 }
 
-void nmb_library_release(NmbLibrary* l) {
-    trace13("lib_rel", l ? l->data.size() : 0, l ? l->names.size() : 0);
-    delete l;
-}
+void nmb_library_release(NmbLibrary* l) { delete l; }
 uint32_t nmb_library_function_count(const NmbLibrary* l) {
-    uint32_t n = l ? uint32_t(l->names.size()) : 0;
-    trace13("lib_fcount", n, l ? l->data.size() : 0);
-    return n;
+    return l ? uint32_t(l->names.size()) : 0;
 }
 size_t nmb_library_function_name(const NmbLibrary* l, uint32_t index, char* out, size_t size) {
     if (!l || index >= l->names.size()) return 0;
-    if (index < 3) trace13("lib_fname", index, l->names[index].size());
     return copyStr(l->names[index], out, size);
 }
 
 NmbFunction* nmb_function_new_specialized(NmbLibrary* l, const char* name, const struct NmbConstant* constants, uint32_t count) {
     if (!l || !name) return fail<NmbFunction>("null library/name");
-    trace13("fn_new", count, 0);
     auto* fn = new NmbFunction();
     fn->dev = l->dev;
     fn->name = name;
@@ -1091,14 +1215,13 @@ NmbFunction* nmb_function_new_specialized(NmbLibrary* l, const char* name, const
 NmbFunction* nmb_function_new(NmbLibrary* l, const char* name) {
     return nmb_function_new_specialized(l, name, nullptr, 0);
 }
-void nmb_function_release(NmbFunction* f) { trace13("fn_rel", f ? f->type : 0, 0); delete f; }
+void nmb_function_release(NmbFunction* f) { delete f; }
 uint64_t nmb_function_type(const NmbFunction* f) { return f ? f->type : 0; }
 
 // --- Pipelines ----------------------------------------------------------------------------------
 
 NmbComputePipeline* nmb_compute_pipeline_new(NmbDevice* d, NmbFunction* f) {
     if (!d || !f) return fail<NmbComputePipeline>("null device/function");
-    trace13("cpipe_new", 0, 0);
     const uint64_t t0 = nowUs();
     std::string why;
     auto ck = compileAir(f->bitcode.data(), f->bitcode.size(), &why, f->constants);
@@ -1136,10 +1259,6 @@ uint64_t nmb_compute_pipeline_execution_width(const NmbComputePipeline* p) {
 
 NmbRenderPipeline* nmb_render_pipeline_new(NmbDevice* d, const struct NmbRenderPipelineDescriptor* desc) {
     if (!d || !desc || !desc->vertex) return fail<NmbRenderPipeline>("invalid render pipeline desc");
-    static std::atomic<int> rpn{0};
-    int id = ++rpn;
-    if (id <= 20) hmLog("hm-bridge: rpipe #%d vs=%s fs=%s c0=%llu", id, desc->vertex->name.c_str(),
-                        desc->fragment ? desc->fragment->name.c_str() : "null", (unsigned long long)desc->colors[0].format);
     const uint64_t t0 = nowUs();
     std::string why;
     auto vs = compileStage(desc->vertex->bitcode.data(), desc->vertex->bitcode.size(), &why, desc->vertex->constants, 0);
@@ -1226,13 +1345,12 @@ NmbRenderPipeline* nmb_render_pipeline_new(NmbDevice* d, const struct NmbRenderP
 NmbRenderPipeline* nmb_render_pipeline_new_with_options(NmbDevice* d, const struct NmbRenderPipelineDescriptor* desc, const struct NmbPipelineOptions*) {
     return nmb_render_pipeline_new(d, desc);
 }
-void nmb_render_pipeline_release(NmbRenderPipeline* p) { trace13("rpipe_rel", 0, 0); delete p; }
+void nmb_render_pipeline_release(NmbRenderPipeline* p) { delete p; }
 
 // --- Samplers & DepthStencil --------------------------------------------------------------------
 
 NmbSampler* nmb_sampler_new(NmbDevice* d, const struct NmbSamplerDescriptor* desc) {
     if (!d || !desc) return fail<NmbSampler>("null device/desc");
-    trace13("samp_new", desc->min_filter, desc->s_address);
     SamplerDesc sd{};
     sd.minFilter = uint32_t(desc->min_filter);
     sd.magFilter = uint32_t(desc->mag_filter);
@@ -1249,12 +1367,6 @@ NmbSampler* nmb_sampler_new(NmbDevice* d, const struct NmbSamplerDescriptor* des
     Sampler s{};
     std::string why;
     if (!makeSampler(sd, &s, &why)) return fail<NmbSampler>(why);
-    static std::atomic<int> sp{0};
-    if (sp++ < 12) hmLog("hm-bridge: samp #%d min=%llu mag=%llu mip=%llu addr=%llu,%llu norm=%llu cmp=%llu bc=%llu",
-                         sp.load(), (unsigned long long)desc->min_filter, (unsigned long long)desc->mag_filter,
-                         (unsigned long long)desc->mip_filter, (unsigned long long)desc->s_address,
-                         (unsigned long long)desc->t_address, (unsigned long long)desc->normalized,
-                         (unsigned long long)desc->compare, (unsigned long long)desc->border_color);
     auto* ns = new NmbSampler();
     ns->dev = d;
     ns->sampler = std::make_shared<Sampler>(s);
@@ -1264,7 +1376,6 @@ void nmb_sampler_release(NmbSampler* s) { delete s; }
 
 NmbDepthStencil* nmb_depth_stencil_new(NmbDevice*, const struct NmbDepthStencilDescriptor* desc) {
     if (!desc) return fail<NmbDepthStencil>("null depth-stencil desc");
-    trace13("ds_new", desc->compare, desc->write);
     auto* ds = new NmbDepthStencil();
     ds->depth.compare = uint32_t(desc->compare);
     ds->depth.write = desc->write != 0;
@@ -1296,25 +1407,28 @@ NmbQueue* nmb_queue_new(NmbDevice* d) {
     nq->q = std::shared_ptr<CommandQueue>(std::move(q));
     return nq;
 }
-void nmb_queue_release(NmbQueue* q) { trace13("queue_rel", 0, 0); delete q; }
+void nmb_queue_release(NmbQueue* q) { delete q; }
 
 NmbCommandBuffer* nmb_command_buffer_new(NmbQueue* q) {
     if (!q || !q->q) return fail<NmbCommandBuffer>("null queue");
-    trace13("cb_new", 0, 0);
-    static std::atomic<int> cbn{0};
-    int id = ++cbn;
-    if (id <= 10) hmLog("hm-bridge: cb_new #%d", id);
     auto* ncb = new NmbCommandBuffer();
     ncb->queue = q;
     ncb->cb = q->q->commandBuffer();
     ncb->cb->setGmem(gmemEnabled());
+    if (gmemTuned()) ncb->cb->setGmemTuned(true);
+    if (gmemClear2d()) ncb->cb->setGmemClear2d(true);
+    if (gmemBinning() != 0) ncb->cb->setGmemBinning(gmemBinning());
+    if (gmemSkipEmpty()) ncb->cb->setGmemSkipEmpty(true);
+    if (!gmemTileWfi()) ncb->cb->setGmemTileWfi(false);
+    if (gmemMinDraws() > 0) ncb->cb->setGmemMinDraws(uint32_t(gmemMinDraws()));
+    if (fetchLean()) ncb->cb->setFetchBarrierLean(true);
+    if (overlapDraws() > 0) ncb->cb->setOverlap(unsigned(overlapDraws()));
+    if (passSyncLevel() > 0) ncb->cb->setPassSync(uint8_t(passSyncLevel()));
     ncb->cb->setSkipRefused(true);
     return ncb;
 }
 void nmb_command_buffer_release(NmbCommandBuffer* cb) {
     if (!cb) return;
-    static std::atomic<int> cr{0};
-    if (cr++ < 6) hmLog("hm-bridge: cb_rel committed=%d draws=%u", int(cb->committed), cb->cb ? cb->cb->counts().draws : 0u);
     cb->release();
 }
 
@@ -1367,11 +1481,7 @@ bool nmb_command_buffer_commit(NmbCommandBuffer* cb) {
         for (auto& [fn, ctx] : done) fn(ctx);
         cb->release();
     });
-    static std::atomic<int> clog_pre{0};
-    if (clog_pre++ < 12) hmLog("hm-trace: cb->commit() BEGIN #%d draws=%u", clog_pre.load(), cb->cb->counts().draws);
     cb->cb->commit();
-    static std::atomic<int> clog{0};
-    if (clog++ < 10) hmLog("hm-bridge: cb commit #%d", clog.load());
     return true;
 }
 
@@ -1380,9 +1490,7 @@ bool nmb_command_buffer_wait_scheduled(NmbCommandBuffer* cb) {
     return cb->cb->waitUntilScheduled(5000000000ll);
 }
 
-int nmb_command_buffer_wait(NmbCommandBuffer* cb, uint64_t tmo) {
-    static std::atomic<int> cw{0};
-    if (cw++ < 6) hmLog("hm-bridge: cb_wait tmo=%llu committed=%d", (unsigned long long)tmo, cb ? int(cb->committed) : -1);
+int nmb_command_buffer_wait(NmbCommandBuffer* cb, uint64_t) {
     if (!cb || !cb->cb) return 1;
     cb->cb->waitUntilCompleted();
     return 0;
@@ -1504,11 +1612,6 @@ NmbEncoder* nmb_render_encoder_new(NmbCommandBuffer* cb, const struct NmbRenderP
         e->passH = uint32_t(desc->height ? desc->height : desc->colors[0].texture->tex->height());
     }
     if (desc->visibility && desc->visibility->buf) e->visibility = desc->visibility->buf;
-    static std::atomic<int> rlog{0};
-    if (rlog++ < 8) hmLog("hm-bridge: render_enc %ux%u c0=%p fmt=%llu load=%llu store=%llu",
-                          e->passW, e->passH, desc->colors[0].texture,
-                          desc->colors[0].texture ? (unsigned long long)desc->colors[0].texture->desc.format : 0ull,
-                          (unsigned long long)desc->colors[0].load, (unsigned long long)desc->colors[0].store);
     return e;
 }
 
@@ -1535,15 +1638,12 @@ bool nmb_render_color_unused(NmbEncoder* e, uint32_t index) {
 
 bool nmb_encoder_end(NmbEncoder* e) {
     if (!e) return false;
-    static std::atomic<int> en{0};
-    int id = ++en;
-    if (id <= 12) hmLog("hm-bridge: enc_end #%d kind=%d draws=%u", id, int(e->kind), e->drawCount);
     if (e->kind == NmbEncoder::kRender && e->drawCount == 0 && !e->discarded && e->rawColors[0].texture) {
         e->syncPassForDraw(true);
         if (e->pass.load == LoadAction::kClear) {
-            if (id <= 16) hmLog("hm-trace: clear BEGIN #%d %ux%u ubwc=%d", id, e->passW, e->passH, int(e->rawColors[0].texture->ubwcTagged));
             bool ok = e->ncb->cb->clear(e->pass);
-            if (!ok && id <= 12) hmLog("hm-bridge: clear fail: %s", e->ncb->cb->lastSkipped().c_str());
+            static std::atomic<int> cf{0};
+            if (!ok && cf++ < 8) hmLog("hm-bridge: clear fail: %s", e->ncb->cb->lastSkipped().c_str());
         }
     }
     e->ended = true;
@@ -1552,8 +1652,6 @@ bool nmb_encoder_end(NmbEncoder* e) {
 }
 
 void nmb_encoder_discard(NmbEncoder* e) {
-    static std::atomic<int> dc{0};
-    if (dc++ < 8) hmLog("hm-bridge: enc_discard kind=%d", e ? int(e->kind) : -1);
     if (e) { e->discarded = true; delete e; }
 }
 
@@ -1721,18 +1819,11 @@ static bool recordDraw(NmbEncoder* e, uint64_t primitive, uint32_t start, uint32
     Bindings vsb = e->buildBindings(1, &e->rpipe->vsInlineSamplers);
     Bindings fsb = e->buildBindings(2, &e->rpipe->fsInlineSamplers);
     e->ncb->cb->keepAlive(e->rpipe->prog);
-    static std::atomic<int> dr_pre{0};
-    if (dr_pre++ < 12) hmLog("hm-trace: draw BEGIN #%d (%s) %ux%u n=%u ubwc=%d", dr_pre.load(),
-                             e->rpipe->prog->name.c_str(), e->passW, e->passH, count,
-                             int(e->rawColors[0].texture->ubwcTagged));
     bool ok = e->ncb->cb->draw(e->rpipe->prog->program, e->pass, d, vsb, fsb);
     if (!ok) {
         static std::atomic<int> dlog{0};
         if (dlog++ < 20) hmLog("hm-bridge: draw refused (%s) %ux%u: %s",
                                e->rpipe->prog->name.c_str(), e->passW, e->passH, e->ncb->cb->lastSkipped().c_str());
-    } else {
-        static std::atomic<int> oklog{0};
-        if (oklog++ < 8) hmLog("hm-bridge: draw ok (%s) %ux%u n=%u", e->rpipe->prog->name.c_str(), e->passW, e->passH, count);
     }
     e->drawCount++;
     return ok;
@@ -1770,9 +1861,6 @@ bool nmb_blit_copy_texture(NmbEncoder* e, NmbTexture* src, uint64_t, uint64_t sl
 bool nmb_blit_buffer_to_texture(NmbEncoder* e, NmbBuffer* src, uint64_t offset, uint64_t bpr, uint64_t bpi,
                                 const uint64_t sz[3], NmbTexture* dst, uint64_t slice, uint64_t level, const uint64_t o[3]) {
     if (!e || !src || !dst || !src->buf || !dst->tex || !sz || !o) return false;
-    static std::atomic<int> b2t{0};
-    if (b2t++ < 8) hmLog("hm-bridge: b2t fmt=%llu %llux%llu bpr=%llu", (unsigned long long)dst->desc.format,
-                         (unsigned long long)sz[0], (unsigned long long)sz[1], (unsigned long long)bpr);
     const uint8_t* ptr = static_cast<const uint8_t*>(src->buf->contents()) + src->origOffset + offset;
     std::string why;
     bool ok = (sz[2] > 1 || slice > 0)
@@ -1786,8 +1874,37 @@ bool nmb_blit_buffer_to_texture(NmbEncoder* e, NmbBuffer* src, uint64_t offset, 
 bool nmb_blit_texture_to_buffer(NmbEncoder* e, NmbTexture* src, uint64_t slice, uint64_t level, const uint64_t o[3],
                                 const uint64_t sz[3], NmbBuffer* dst, uint64_t offset, uint64_t bpr, uint64_t bpi) {
     if (!e || !src || !dst || !src->tex || !dst->buf || !sz || !o) return false;
-    uint8_t* ptr = static_cast<uint8_t*>(dst->buf->contents()) + dst->origOffset + offset;
     std::string why;
+    if (src->tex->compressed() && sz[2] <= 1 && slice == 0 && bpr % 64 == 0 && (dst->origOffset + offset) % 64 == 0) {
+        TextureDesc td{};
+        td.type = TextureType::k2D;
+        td.format = src->tex->format();
+        td.width = uint32_t(sz[0]);
+        td.height = uint32_t(sz[1]);
+        td.depth = 1;
+        td.mipLevels = 1;
+        td.samples = 1;
+        td.usage = kTextureUsageRenderTarget | kTextureUsageRead | kTextureUsageWrite;
+        auto dstTex = Texture::overBuffer(dst->buf, dst->origOffset + offset, bpr, td, &why);
+        if (dstTex) {
+            render::BlitRect sr{uint32_t(o[0]), uint32_t(o[1]), uint32_t(sz[0]), uint32_t(sz[1])};
+            render::BlitRect dr{0, 0, uint32_t(sz[0]), uint32_t(sz[1])};
+            if (e->ncb->cb->blit(*src->tex, uint32_t(level), sr, *dstTex, 0, dr, false)) {
+                e->ncb->cb->keepAlive(dstTex);
+                static std::atomic<int> t2b{0};
+                if (t2b++ < 4) hmLog("hm-bridge: t2b UBWC gpu blit %llux%llu bpr=%llu ok",
+                                     (unsigned long long)sz[0], (unsigned long long)sz[1], (unsigned long long)bpr);
+                return true;
+            }
+            why = e->ncb->cb->lastSkipped();
+            hmLog("hm-bridge: t2b UBWC gpu blit fail: %s", why.c_str());
+        } else {
+            hmLog("hm-bridge: t2b UBWC overBuffer fail: %s", why.c_str());
+        }
+        setErr(why);
+        return false;
+    }
+    uint8_t* ptr = static_cast<uint8_t*>(dst->buf->contents()) + dst->origOffset + offset;
     bool ok = (sz[2] > 1 || slice > 0)
                   ? src->tex->readSlices(uint32_t(level), uint32_t(o[0]), uint32_t(o[1]), uint32_t(slice + o[2]),
                                          uint32_t(sz[0]), uint32_t(sz[1]), uint32_t(sz[2]), ptr, bpr, bpi, &why)

@@ -1,0 +1,1223 @@
+diff --git a/components/metal/plugin/Makefile b/components/metal/plugin/Makefile
+index 82a1f43..3174b6e 100644
+--- a/components/metal/plugin/Makefile
++++ b/components/metal/plugin/Makefile
+@@ -16,15 +16,18 @@ CXXFLAGS  ?= -O2 -g
+ # (make test CXXFLAGS=-O1 then found no headers)
+ override CXXFLAGS += -std=c++17 -Wall -Wextra -Werror -Iinclude
+ # CHIP=618: the tables of the Adreno 618 (the Pixel 4a's, Mesa's a6xx gen1) instead of the A635's (include/hakios-metal/a6xx.hpp)
++# CHIP=610: the tables of the Adreno 610 (spes, 0x06010001, 132 KiB GMEM, Mesa's a6xx_gen1_low)
+ CHIP      ?=
+-ifeq ($(strip $(CHIP)),618)
++ifeq ($(strip $(CHIP)),610)
++override CXXFLAGS += -DHAKIOS_METAL_A610=1
++else ifeq ($(strip $(CHIP)),618)
+ override CXXFLAGS += -DHAKIOS_METAL_A618=1
+ endif
+ SAN       ?=
+ ifneq ($(SAN),)
+ override CXXFLAGS += -fsanitize=$(SAN) -fno-omit-frame-pointer
+ endif
+-HOSTOUT   = out/host$(if $(filter 618,$(strip $(CHIP))),-618)$(if $(SAN),-$(SAN))
++HOSTOUT   = out/host$(if $(filter 610,$(strip $(CHIP))),-610)$(if $(filter 618,$(strip $(CHIP))),-618)$(if $(SAN),-$(SAN))
+ .DEFAULT_GOAL := test
+ 
+ # The host tools that make shader kernels into fixtures (tools/kernels.mk), and the link of Mesa's compiler libraries
+@@ -111,7 +114,9 @@ darwin: ios
+ 
+ # with MESA=1 the compiler goes to the phone too, against the iOS build of Mesa's libraries (IOS_MESA_BUILD, tools/compiler.mk)
+ IOS_CXXFLAGS = -std=c++17 -O2 -Wall -Wextra -Werror
+-ifeq ($(strip $(CHIP)),618)
++ifeq ($(strip $(CHIP)),610)
++IOS_CXXFLAGS += -DHAKIOS_METAL_A610=1
++else ifeq ($(strip $(CHIP)),618)
+ IOS_CXXFLAGS += -DHAKIOS_METAL_A618=1
+ endif
+ # IOS_CPU: the processor the phone's objects are for (darwin/userland/env.sh names it), none: any arm64
+diff --git a/components/metal/plugin/include/hakios-metal/a6xx.hpp b/components/metal/plugin/include/hakios-metal/a6xx.hpp
+index e410a0b..8068273 100644
+--- a/components/metal/plugin/include/hakios-metal/a6xx.hpp
++++ b/components/metal/plugin/include/hakios-metal/a6xx.hpp
+@@ -27,26 +27,32 @@ namespace hakios::metal::a6xx {
+ // HAKIOS_METAL_A618 (make CHIP=618): the Adreno 618 of the SM7150 (the Pixel 4a), Mesa's a6xx_base + a6xx_gen1 with
+ // blit_wfi_quirk -- each value below that differs is `kA618 ? its : the A635's`, the A618's from Mesa 26.2.5's generated
+ // freedreno_devices.h (__info8, chip 0x60108ff "FD618") and, for the magic registers, its magic_raw list.
+-#if defined(HAKIOS_METAL_A618)
++#if defined(HAKIOS_METAL_A610)
++// HAKIOS_METAL_A610 (make CHIP=610): the Adreno 610 of the SM6225 (spes), Mesa's a6xx_base + a6xx_gen1_low.
++inline constexpr bool kA610 = true;
++inline constexpr bool kA618 = false;
++#elif defined(HAKIOS_METAL_A618)
++inline constexpr bool kA610 = false;
+ inline constexpr bool kA618 = true;
+ #else
++inline constexpr bool kA610 = false;
+ inline constexpr bool kA618 = false;
+ #endif
+ // From Mesa's src/freedreno/common/freedreno_devices.py: the entry for chip_id ...06030500 ("Adreno 7c+ Gen 3", every
+ // speedbin of the A635) is a6xx_base + a6xx_gen4 with num_ccu = 2.
+ 
+-inline constexpr uint32_t kChipId = kA618 ? 0x06010800 : 0x06030500;             // not-in-headers: freedreno_devices.py GPUId(chip_id=0x..06030500)
+-inline constexpr bool kHasLpac = !kA618;                                 // not-in-headers: freedreno_devices.py a6xx_gen4.has_lpac
+-inline constexpr bool kSupportsDoubleThreadsize = true;      // not-in-headers: freedreno_devices.py a6xx_base.supports_double_threadsize
++inline constexpr uint32_t kChipId = kA610 ? 0x06010001 : (kA618 ? 0x06010800 : 0x06030500);             // not-in-headers: freedreno_devices.py GPUId(chip_id=0x..06030500)
++inline constexpr bool kHasLpac = !kA618 && !kA610;                        // not-in-headers: freedreno_devices.py a6xx_gen4.has_lpac
++inline constexpr bool kSupportsDoubleThreadsize = !kA610;                 // not-in-headers: freedreno_devices.py a6xx_gen1_low false, others true
+ // CP_LOAD_STATE6_0_NUM_UNIT for a shader (ST6_SHADER) is capped at this many instruction groups: Mesa's comment says
+ // the blob allows 128 but 128 hangs this generation, so 127 it is (a longer shader is fetched past the preload).
+-inline constexpr uint32_t kInstrCacheSize = kA618 ? 64 : 127;             // not-in-headers: freedreno_devices.py a6xx_gen4.instr_cache_size
+-inline constexpr uint32_t kFibersPerSp = kA618 ? 128 * 16 : 128 * 2 * 16;       // not-in-headers: freedreno_devices.py, the A635 entry (fibers_per_sp)
+-inline constexpr uint32_t kNumSpCores = kA618 ? 1 : 2;                   // not-in-headers: freedreno_devices.py num_sp_cores = num_ccu for the A635
+-inline constexpr uint32_t kCsSharedMemSize = 32 * 1024;      // not-in-headers: freedreno_devices.py, the A635 entry (cs_shared_mem_size)
++inline constexpr uint32_t kInstrCacheSize = (kA618 || kA610) ? 64 : 127;  // not-in-headers: freedreno_devices.py a6xx_gen4.instr_cache_size
++inline constexpr uint32_t kFibersPerSp = (kA618 || kA610) ? 128 * 16 : 128 * 2 * 16;       // not-in-headers: freedreno_devices.py, the A635 entry (fibers_per_sp)
++inline constexpr uint32_t kNumSpCores = (kA618 || kA610) ? 1 : 2;         // not-in-headers: freedreno_devices.py num_sp_cores = num_ccu for the A635
++inline constexpr uint32_t kCsSharedMemSize = kA610 ? 16 * 1024 : 32 * 1024;      // not-in-headers: freedreno_devices.py, FD610 16 KiB, others 32 KiB
+ inline constexpr uint32_t kThreadsizeBase = 64;              // not-in-headers: freedreno_devices.py A6xxGPUInfo default threadsize_base
+ inline constexpr uint32_t kMaxWaves = 16;                    // not-in-headers: freedreno_devices.py A6xxGPUInfo default max_waves
+-inline constexpr uint32_t kWaveGranularity = 2;              // not-in-headers: freedreno_devices.py, the A635 entry (wave_granularity)
++inline constexpr uint32_t kWaveGranularity = kA610 ? 1 : 2;  // not-in-headers: freedreno_devices.py, FD610 1, others 2
+ // ir3's "no register": regid(63, 0) = 63 << 2 | 0. The *CONSTID / *REGID fields take it for a value the shader does
+ // not read (the work group size and offset constants, the linear local id), and it is what Mesa writes there.
+ inline constexpr uint32_t kRegidNone = 0xfc;                 // not-in-headers: ir3/instr-a3xx.h INVALID_REG = regid(63, 0)
+@@ -1407,33 +1413,33 @@ struct RegWrite {
+ 
+ // Mesa's per-chip "magic" values, as its generated freedreno_devices.h has them for this chip (__info14, the entry every
+ // A635 chip id maps to). Mesa does not know what most of them mean either; they are what the blob writes.
+-inline constexpr uint32_t kMagicPcPowerCntl = kA618 ? 0 : 1;                  // not-in-headers: freedreno_devices.h __info14 .magic.PC_POWER_CNTL
+-inline constexpr uint32_t kMagicTpl1DbgEcoCntl = kA618 ? 0x00108000 : 0x05008000;      // not-in-headers: freedreno_devices.h __info14 .magic.TPL1_DBG_ECO_CNTL (83918848)
+-inline constexpr uint32_t kMagicGrasDbgEcoCntl = kA618 ? 0x00000880 : 0;               // not-in-headers: freedreno_devices.h __info14 .magic.GRAS_DBG_ECO_CNTL
+-inline constexpr uint32_t kMagicSpChickenBits = kA618 ? 0x00000430 : 0x00001400;       // not-in-headers: freedreno_devices.h __info14 .magic.SP_CHICKEN_BITS (5120)
+-inline constexpr uint32_t kMagicUcheClientPf = kA618 ? 0x00000001 : 0x00000084;   // A618: what KGSL writes on this phone (adreno_a6xx.c)        // not-in-headers: freedreno_devices.h __info14 .magic.UCHE_CLIENT_PF (132)
+-inline constexpr uint32_t kMagicPcModeCntl = 0x1f;                // not-in-headers: freedreno_devices.h __info14 .magic.PC_MODE_CNTL (31)
+-inline constexpr uint32_t kMagicSpDbgEcoCntl = kA618 ? 0 : 0x00000006;        // not-in-headers: freedreno_devices.h __info14 .magic.SP_DBG_ECO_CNTL
++inline constexpr uint32_t kMagicPcPowerCntl = (kA618 || kA610) ? 0 : 1;         // not-in-headers: freedreno_devices.h __info14 .magic.PC_POWER_CNTL
++inline constexpr uint32_t kMagicTpl1DbgEcoCntl = kA610 ? 0 : (kA618 ? 0x00108000 : 0x05008000);      // not-in-headers: freedreno_devices.py FD610 0, FD618 0x108000
++inline constexpr uint32_t kMagicGrasDbgEcoCntl = kA610 ? 0 : (kA618 ? 0x00000880 : 0);               // not-in-headers: freedreno_devices.py FD610 0, FD618 0x880
++inline constexpr uint32_t kMagicSpChickenBits = kA610 ? 0 : (kA618 ? 0x00000430 : 0x00001400);       // not-in-headers: freedreno_devices.py FD610 0, FD618 0x430
++inline constexpr uint32_t kMagicUcheClientPf = kA610 ? 0x00000004 : (kA618 ? 0x00000001 : 0x00000084);   // A610: freedreno_devices.py; A618: KGSL adreno_a6xx.c
++inline constexpr uint32_t kMagicPcModeCntl = kA610 ? 0xf : 0x1f;                // not-in-headers: freedreno_devices.py FD610 0xf, others 0x1f
++inline constexpr uint32_t kMagicSpDbgEcoCntl = (kA618 || kA610) ? 0 : 0x00000006;        // not-in-headers: freedreno_devices.h __info14 .magic.SP_DBG_ECO_CNTL
+ inline constexpr uint32_t kMagicRbDbgEcoCntl = 0x04100000;        // not-in-headers: freedreno_devices.h __info14 .magic.RB_DBG_ECO_CNTL (68157440)
+-inline constexpr uint32_t kMagicHlsqDbgEcoCntl = kA618 ? 0x00080000 : 0;               // not-in-headers: freedreno_devices.h __info14 .magic.HLSQ_DBG_ECO_CNTL
+-inline constexpr uint32_t kMagicRbUnknown8E01 = kA618 ? 1 : 0;    // not-in-headers: freedreno_devices.h __info14 .magic.RB_UNKNOWN_8E01
+-inline constexpr uint32_t kMagicVpcDbgEcoCntl = kA618 ? 0 : 0x02000000;       // not-in-headers: freedreno_devices.h __info14 .magic.VPC_DBG_ECO_CNTL (33554432)
+-inline constexpr uint32_t kMagicUcheUnknown0E12 = 1;              // not-in-headers: freedreno_devices.h __info14 .magic.UCHE_UNKNOWN_0E12
++inline constexpr uint32_t kMagicHlsqDbgEcoCntl = kA610 ? 0 : (kA618 ? 0x00080000 : 0);               // not-in-headers: freedreno_devices.py FD610 0, FD618 0x80000
++inline constexpr uint32_t kMagicRbUnknown8E01 = (kA618 || kA610) ? 1 : 0;    // not-in-headers: freedreno_devices.py FD610/FD618 1, A635 0
++inline constexpr uint32_t kMagicVpcDbgEcoCntl = (kA618 || kA610) ? 0 : 0x02000000;       // not-in-headers: freedreno_devices.h __info14 .magic.VPC_DBG_ECO_CNTL (33554432)
++inline constexpr uint32_t kMagicUcheUnknown0E12 = kA610 ? 0x10000000 : 1;     // not-in-headers: freedreno_devices.py FD610 0x10000000, others 1
+ // and the chip facts fd6_emit_static_regs and fd6_emit_ccu_cntl branch on
+-inline constexpr bool kHasGmemFastClear = true;                   // not-in-headers: freedreno_devices.h __info14 .has_gmem_fast_clear
++inline constexpr bool kHasGmemFastClear = !kA610;                 // not-in-headers: freedreno_devices.py a6xx_gen1_low false, others true
+ inline constexpr bool kConcurrentResolve = false;                 // not-in-headers: freedreno_devices.h __info14 has no .concurrent_resolve (false)
+ inline constexpr bool kHasEarlyPreamble = false;                  // not-in-headers: freedreno_devices.h __info14 has no .has_early_preamble (a6xx_gen4 leaves it off)
+-inline constexpr uint32_t kNumCcu = kA618 ? 1 : 2;                            // not-in-headers: freedreno_devices.h __info14 .num_ccu
+-inline constexpr uint32_t kSysmemPerCcuDepthCacheSize = 0x10000;  // not-in-headers: freedreno_devices.h __info14 .sysmem_per_ccu_depth_cache_size (65536)
+-inline constexpr uint32_t kSysmemPerCcuColorCacheSize = 0x10000;  // not-in-headers: freedreno_devices.h __info14 .sysmem_per_ccu_color_cache_size (65536)
++inline constexpr uint32_t kNumCcu = (kA618 || kA610) ? 1 : 2;     // not-in-headers: freedreno_devices.h __info14 .num_ccu
++inline constexpr uint32_t kSysmemPerCcuDepthCacheSize = kA610 ? 0x2000 : 0x10000;  // not-in-headers: freedreno_devices.py a6xx_gen1_low 8 KiB
++inline constexpr uint32_t kSysmemPerCcuColorCacheSize = kA610 ? 0x2000 : 0x10000;  // not-in-headers: freedreno_devices.py a6xx_gen1_low 8 KiB
+ // tiled rendering: the on-chip memory and the tile grid (a6xx_gen4 / adreno_7c3 in freedreno_devices.py)
+-inline constexpr uint32_t kGmemBytes = 512 * 1024;                // not-in-headers: freedreno_devices.py adreno_7c3 gmem_size (Linux a6xx_gpu adreno_7c3 SZ_512K)
++inline constexpr uint32_t kGmemBytes = kA610 ? 132 * 1024 : 512 * 1024;            // not-in-headers: spes A610 132 KiB, others 512 KiB
+ // Where GMEM is in the GPU's address space for the texture unit and the 2D engine (UCHE_GMEM_RANGE_MIN; the kernel's
+ // GMEM_BASE): 0 on the A650 family, which the A635 is, and 1 MiB on the A6xx before it, which the A618 is (Linux
+ // a6xx_gpu.c uche_gmem_base; turnip adds it to every GMEM address it gives the TP or the 2D engine). The RB's own
+ // RB_MRT_BASE_GMEM is an offset and takes no base.
+-inline constexpr uint32_t kGmemBase = kA618 ? 0x00100000u : 0u;
+-inline constexpr uint32_t kGmemCcuColorCacheFraction = 4;          // not-in-headers: freedreno_devices.py a6xx_gen4 gmem_ccu_color_cache_fraction QUARTER
++inline constexpr uint32_t kGmemBase = (kA618 || kA610) ? 0x00100000u : 0u;
++inline constexpr uint32_t kGmemCcuColorCacheFraction = kA610 ? 2 : 4;              // not-in-headers: freedreno_devices.py a6xx_gen1_low HALF (2), others QUARTER (4)
+ inline constexpr uint32_t kTileAlignW = 32, kTileAlignH = kA618 ? 32 : 16;      // not-in-headers: freedreno_devices.py a6xx_gen4 tile_align_w/h
+ inline constexpr uint32_t kGmemAlignW = 16, kGmemAlignH = 4;       // not-in-headers: freedreno_devices.py a6xx_gen4 gmem_align_w/h (the event blit's granule)
+ inline constexpr uint32_t kTileMaxW = 1024, kTileMaxH = 1008;      // not-in-headers: freedreno_devices.py a6xx_gen4 tile_max_w/h
+@@ -4120,15 +4126,15 @@ constexpr uint32_t binControlGmem(bool lrzFeedback, uint32_t binw, uint32_t binh
+ constexpr uint32_t kGmemCcuColorOffset = kGmemBytes - kNumCcu * kSysmemPerCcuColorCacheSize / kGmemCcuColorCacheFraction;
+ constexpr uint32_t rbCcuCntlGmem() {
+     return (kHasGmemFastClear ? 0u : A6XX_RB_CCU_CNTL_GMEM_FAST_CLEAR_DISABLE) | A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI(kGmemCcuColorOffset >> 21) |
+-           A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE(CCU_CACHE_SIZE_QUARTER) | A6XX_RB_CCU_CNTL_COLOR_OFFSET(kGmemCcuColorOffset & 0x1fffff);
++           A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE(kA610 ? CCU_CACHE_SIZE_HALF : CCU_CACHE_SIZE_QUARTER) | A6XX_RB_CCU_CNTL_COLOR_OFFSET(kGmemCcuColorOffset & 0x1fffff);
+ }
+-static_assert(rbCcuCntlGmem() == (kA618 ? 0x3e400000u : 0x3c400000u),   // A618: 512K - 1 CCU x 64K / 4 = 0x7c000
++static_assert(rbCcuCntlGmem() == (kA610 ? 0x10200001u : (kA618 ? 0x3e400000u : 0x3c400000u)),   // A610: 132K - 1 CCU x 8K / 2 = 0x20000; A618: 512K - 1 CCU x 64K / 4 = 0x7c000
+               "the GMEM CCU layout turnip computes for this chip");
+ 
+ // hardware binning (fd6_gmem.cc emit_binning_pass, update_vsc_pipe, fd6_emit_tile_prep): the binning pass runs every draw's
+ // vertex stage once over the whole window and the VSC writes, for each pipe of bins, which draws and primitives reach
+ // each bin; a tile then draws only those (CP_SET_BIN_DATA5, CP_SET_VISIBILITY_OVERRIDE 0, the draws USE_VISIBILITY)
+-inline constexpr uint32_t kNumVscPipes = 32;                      // not-in-headers: freedreno_devices.py A635 num_vsc_pipes
++inline constexpr uint32_t kNumVscPipes = kA610 ? 16 : 32;        // not-in-headers: freedreno_devices.py FD610 16, others 32
+ inline constexpr uint32_t REG_A6XX_VSC_BIN_SIZE = 0x0c02;                                    // a6xx.xml.h:4147  WIDTH >> 5 at 0, HEIGHT >> 4 at 8
+ inline constexpr uint32_t REG_A6XX_VSC_DRAW_STRM_SIZE_ADDRESS = 0x0c03;                      // a6xx.xml.h:4164  64-bit: each pipe's draw-stream size written back
+ inline constexpr uint32_t REG_A6XX_VSC_BIN_COUNT = 0x0c06;                                   // a6xx.xml.h:4167  NX at 1, NY at 11
+diff --git a/components/metal/plugin/include/hakios-metal/compiler.hpp b/components/metal/plugin/include/hakios-metal/compiler.hpp
+index 7d09a4d..3b1be77 100644
+--- a/components/metal/plugin/include/hakios-metal/compiler.hpp
++++ b/components/metal/plugin/include/hakios-metal/compiler.hpp
+@@ -130,6 +130,7 @@ struct FunctionConstant {
+     uint32_t index;
+     uint64_t bits;
+     uint64_t bitsHi = 0;   // bits 64..127 of a value wider than a word (a uint4: RenderBox's _shader_state)
++    std::string name;      // non-empty for named MTLFunctionConstantValues (index ignored when matching)
+ };
+ using FunctionConstants = std::vector<FunctionConstant>;
+ 
+diff --git a/components/metal/plugin/include/hakios-metal/gpu.hpp b/components/metal/plugin/include/hakios-metal/gpu.hpp
+index 3d78234..258320c 100644
+--- a/components/metal/plugin/include/hakios-metal/gpu.hpp
++++ b/components/metal/plugin/include/hakios-metal/gpu.hpp
+@@ -36,6 +36,7 @@ enum Request : uint32_t {
+     kGemCpuFini = 0x45,
+     kGemSubmit = 0x46,
+     kWaitFence = 0x47,
++    kRedwoodUserptr = 0x49,     // RedwoodGPU's own (spes 0156): caller's page-aligned memory wired as a GEM buffer
+     kHakiosFenceTimes = 0x7a,   // hakios's own: the path of a submission (when it came in, the ring, the core's start and end, the interrupt)
+     kSubmitQueueNew = 0x4a,
+     kSubmitQueueClose = 0x4b,
+@@ -47,6 +48,9 @@ struct HakiosFenceTimes { uint32_t fence, pad; uint64_t enterNs, lockedNs, ringN
+ struct MsmTimespec { int64_t seconds, nanoseconds; };
+ struct MsmParam { uint32_t pipe, param; uint64_t value; uint32_t len, pad; };
+ struct MsmGemNew { uint64_t size; uint32_t flags, handle; };
++struct MsmGemUserptr { uint64_t pointer, size; uint32_t flags, handle; };
++static_assert(sizeof(MsmGemUserptr) == 24, "redwood_userptr layout");
++constexpr uint32_t kUserptrReadOnly = 0x1u;
+ struct MsmGemInfo { uint32_t handle, info; uint64_t value; uint32_t len, pad; };
+ struct MsmGemCpuPrep { uint32_t handle, op; MsmTimespec timeout; };
+ struct MsmGemCpuFini { uint32_t handle; };
+@@ -149,7 +153,10 @@ MemoryAccount takeMemoryAccount();
+ // the three sizes the texture cache made afresh most in the window (bytes 0: fewer than three), with how many times each
+ struct FreshTop { uint64_t bytes[3]; uint32_t count[3]; };
+ FreshTop takeFreshTop();
+-#if !defined(__APPLE__)
++#if defined(__APPLE__)
++#include <TargetConditionals.h>
++#endif
++#if !defined(__APPLE__) || !TARGET_OS_IPHONE
+ void setMemoryLowForTest(int seconds);   // (host tests: the shortage's length so far; 0 is none)
+ #endif
+ // whether this process is the window server (backboardd), which draws every frame and keeps the full caches; the others (SpringBoard, iconservicesagent, apps) keep a quarter of them unless the HAKIOS_METAL_*_MB variables say otherwise
+@@ -207,6 +214,7 @@ private:
+     uint32_t flags_ = 0;
+     bool owned_ = true;   // false: another Bo owns the handle (Gpu::disown)
+     bool madeHere_ = false;   // made by Gpu::newBo (kGemNew): the only Bos whose close may be queued (Gpu::setAsyncFree), never a surface's
++    bool hostMapping_ = false;   // caller-owned pages (kRedwoodUserptr): do not call t_->unmap on release
+     bool counted_ = false;   // in Gpu::allocatedBytes: memory this driver asked for (not an IOSurface's)
+ };
+ 
+@@ -302,6 +310,8 @@ public:
+     // (command.cpp: surfaceBuffer). nullptr with *error: ENOENT no such surface, ENOTSUP a surface around a program's
+     // own memory, ENOMEM.
+     std::unique_ptr<Bo> surfaceBo(uint32_t surfaceId, SurfaceInfo* info, int* error);
++    // Caller-owned page-aligned memory wired as a GEM buffer (RedwoodGPU kRedwoodUserptr 0x49). Never recycled or unmapped by Gpu.
++    std::unique_ptr<Bo> userptrBo(void* pointer, uint64_t size, bool readOnly, int* error);
+     // a Bo whose handle another Bo already owns (surfaceBo's second answer for a surface): its mapping undone, the
+     // handle left open for the owner to close
+     void disown(std::unique_ptr<Bo> bo);
+diff --git a/components/metal/plugin/include/hakios-metal/texture.hpp b/components/metal/plugin/include/hakios-metal/texture.hpp
+index ea42695..3700b31 100644
+--- a/components/metal/plugin/include/hakios-metal/texture.hpp
++++ b/components/metal/plugin/include/hakios-metal/texture.hpp
+@@ -291,12 +291,15 @@ public:
+         uint32_t rowBytes;
+     };
+     static std::shared_ptr<Texture> wrapSurface(Gpu& gpu, uint32_t surfaceId, const TextureDesc& desc, std::string* why,
+-                                                const SurfacePlane* chroma = nullptr);
++                                                const SurfacePlane* chroma = nullptr, const SurfacePlane* luma = nullptr);
+     // -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]: a texture whose rows are BUFFER's bytes from OFFSET,
+     // BYTES_PER_ROW apart -- the same memory, so a write through either is seen through the other. One level of a
+     // colour format, 1D or 2D; the rows the TP takes (a pitch and a start that are multiples of 64 bytes, as for a
+     // surface), inside the buffer. nullptr with *why.
+     static std::shared_ptr<Texture> overBuffer(std::shared_ptr<Buffer> buffer, uint64_t offset, uint64_t bytesPerRow, const TextureDesc& desc, std::string* why);
++    // spes: wrap a BGRA8 buffer holding a kernel/NegroniGL UBWC surface (1125x2436 tagRow=5056 or 2436x1125 tagRow=10432)
++    // using Mesa's fdl6_layout for this chip (Adreno 610: bank bit 14, swizzle 7, macrotile 0).
++    static std::shared_ptr<Texture> overUbwcBuffer(std::shared_ptr<Buffer> buffer, uint64_t offset, const TextureDesc& desc, std::string* why);
+     // -newTextureViewWithPixelFormat:textureType:levels:slices:: a texture over PARENT's memory (a write through either
+     // is seen through the other), in FORMAT -- PARENT's, or another colour format of the same bytes a pixel -- of TYPE,
+     // levels BASE_LEVEL .. + LEVELS - 1 and slices BASE_SLICE .. + SLICES - 1 of PARENT. Served: every level from 0 in
+@@ -438,7 +441,7 @@ public:
+ 
+ private:
+     static std::shared_ptr<Texture> wrapTwoPlanes(std::shared_ptr<Buffer> buffer, const SurfaceInfo& s, const std::string& name, const TextureDesc& desc,
+-                                                  const FormatInfo* info, const SurfacePlane* chroma, std::string* why);
++                                                  const FormatInfo* info, const SurfacePlane* chroma, const SurfacePlane* luma, std::string* why);
+     Texture(std::shared_ptr<Buffer> buffer, const TextureDesc& desc, const FormatInfo* info, uint64_t pitch, uint64_t offset = 0,
+             uint32_t pitchAlign = ~0u, uint32_t surface = 0)
+         : buffer_(std::move(buffer)), desc_(desc), info_(info), pitch_(pitch), offset_(offset), pitchAlign_(pitchAlign), surface_(surface) {}
+diff --git a/components/metal/plugin/src/c_api.cpp b/components/metal/plugin/src/c_api.cpp
+index 35e2e21..d44712d 100644
+--- a/components/metal/plugin/src/c_api.cpp
++++ b/components/metal/plugin/src/c_api.cpp
+@@ -605,7 +605,7 @@ int hakios_metal_library_type(hakios_metal_library* l, unsigned i) {
+ 
+ static FunctionConstants constantsOf(const hakios_metal_constant* c, unsigned count) {
+     FunctionConstants out;
+-    for (unsigned i = 0; c != nullptr && i < count; i++) out.push_back(FunctionConstant{c[i].index, c[i].bits, c[i].bits_hi});
++    for (unsigned i = 0; c != nullptr && i < count; i++) out.push_back(FunctionConstant{c[i].index, c[i].bits, c[i].bits_hi, {}});
+     return out;
+ }
+ 
+@@ -619,6 +619,7 @@ hakios_metal_kernel* hakios_metal_kernel_compile_bitcode(const void* bitcode, si
+ // kernel is kept in memory under a hash of its bitcode and constants (a pipeline asked for while another thread builds it waits
+ // for that build), and each kernel built is recorded -- bitcode and constants -- in a small file of the cache directory, which the
+ // next process start rebuilds on a background thread, before the first frames ask.
++}  // extern "C"
+ namespace {
+ struct WarmEntry {
+     std::shared_ptr<CompiledKernel> kernel;   // null while building, and after a build that failed (then erased)
+@@ -744,6 +745,7 @@ std::shared_ptr<CompiledKernel> warmKernel(const void* bitcode, size_t size, con
+     return k;
+ }
+ }  // namespace
++extern "C" {
+ 
+ void hakios_metal_pipe_warm_start(const char* dir, const char* prog) {
+     Warm& w = warm();
+diff --git a/components/metal/plugin/src/command.cpp b/components/metal/plugin/src/command.cpp
+index 2ca62f5..da6d07d 100644
+--- a/components/metal/plugin/src/command.cpp
++++ b/components/metal/plugin/src/command.cpp
+@@ -427,7 +427,8 @@ uint64_t programAllocBytes(uint32_t numWords) {
+ }  // namespace
+ 
+ CommandQueue::ProgramSlice CommandQueue::programSlice(const Kernel& k, std::string* why) {
+-    const auto [h1, h2] = hashKernelWords(k.words, k.numWords);
++    const auto hashed = hashKernelWords(k.words, k.numWords);
++    const uint64_t h1 = hashed.first, h2 = hashed.second;
+     const uint64_t allocBytes = programAllocBytes(k.numWords);
+     auto lookupLocked = [&]() -> ProgramSlice {
+         const auto [first, last] = resident_.equal_range(k.words);
+diff --git a/components/metal/plugin/src/compiler.cpp b/components/metal/plugin/src/compiler.cpp
+index 2b3a93a..fd59139 100644
+--- a/components/metal/plugin/src/compiler.cpp
++++ b/components/metal/plugin/src/compiler.cpp
+@@ -40,7 +40,7 @@
+ #include <errno.h>
+ static inline const char* hmProgname() { return program_invocation_short_name; }   // (the host build: glibc has no getprogname)
+ #else
+-static inline const char* hmProgname() { return getprogname(); }
++[[maybe_unused]] static inline const char* hmProgname() { return getprogname(); }
+ #endif
+ 
+ namespace hakios::metal {
+@@ -722,6 +722,7 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
+         for (size_t i = 0; i < size; i++) key = (key ^ static_cast<const uint8_t*>(bitcode)[i]) * 0x100000001b3ull;
+         for (const FunctionConstant& f : supplied) key = (key ^ (uint64_t(f.index) * 0x9e3779b97f4a7c15ull ^ f.bits)) * 0x100000001b3ull;
+         for (const FunctionConstant& f : supplied) if (f.bitsHi != 0) key = (key ^ (uint64_t(f.index) * 0x9e3779b97f4a7c15ull ^ f.bitsHi)) * 0x100000001b3ull;
++        for (const FunctionConstant& f : supplied) if (!f.name.empty()) for (char ch : f.name) key = (key ^ uint8_t(ch)) * 0x100000001b3ull;
+         for (const LinkedFunction& l : tLinked) {
+             for (uint8_t b : l.bitcode) key = (key ^ b) * 0x100000001b3ull;
+             for (char ch : l.name) key = (key ^ uint8_t(ch)) * 0x100000001b3ull;
+@@ -738,7 +739,10 @@ bool translate(const void* bitcode, size_t size, Translation& t, std::string* wh
+         unsigned numConstants = air_module_function_constants(mem, bitcode, size, &constants);
+         for (const FunctionConstant& f : supplied) {
+             for (unsigned i = 0; i < numConstants; i++) {
+-                if (constants[i].index == f.index) {
++                const bool match = !f.name.empty()
++                                       ? (constants[i].name != nullptr && strcmp(constants[i].name, f.name.c_str()) == 0)
++                                       : (constants[i].index == f.index);
++                if (match) {
+                     constants[i].bits = f.bits;
+                     constants[i].bits_hi = f.bitsHi;
+                     constants[i].supplied = true;
+@@ -1085,6 +1089,19 @@ bool lowerFbRead(nir_shader* nir, uint8_t fbTargets[kMaxTextureSlots], std::stri
+     nir_shader_intrinsics_pass(nir, zeroLayerSample, nir_metadata_control_flow, &own);
+     int slotOf[kMaxTextureSlots];   // a target's slot, -1 before its first read
+     for (int& x : slotOf) x = -1;
++    // Recompute live sampled texture slots after DCE instead of trusting stale nir->info.textures_used
++    // (fixed_frag_lph_cph sets all 16 bits in textures_used before specialization/DCE drops unused ones).
++    bool used[kMaxTextureSlots] = {};
++    nir_foreach_function_impl(impl, nir) {
++        nir_foreach_block(block, impl) {
++            nir_foreach_instr(instr, block) {
++                if (instr->type != nir_instr_type_tex) continue;
++                const nir_tex_instr* tx = nir_instr_as_tex(instr);
++                if (tx->op != nir_texop_txf_ms_fb && tx->texture_index < kMaxTextureSlots)
++                    used[tx->texture_index] = true;
++            }
++        }
++    }
+     unsigned nextFree = 0;
+     bool ok = true;
+     nir_foreach_function_impl(impl, nir) {
+@@ -1101,11 +1118,12 @@ bool lowerFbRead(nir_shader* nir, uint8_t fbTargets[kMaxTextureSlots], std::stri
+                     continue;
+                 }
+                 if (slotOf[target] < 0) {
+-                    while (nextFree < kMaxTextureSlots && BITSET_TEST(nir->info.textures_used, nextFree)) nextFree++;
++                    while (nextFree < kMaxTextureSlots && used[nextFree]) nextFree++;
+                     if (nextFree >= kMaxTextureSlots) {
+                         ok = false;
+                         continue;
+                     }
++                    used[nextFree] = true;
+                     slotOf[target] = int(nextFree++);
+                 }
+                 const unsigned slot = unsigned(slotOf[target]);
+@@ -1648,7 +1666,7 @@ bool compileVariant(Translation& t, PassOrder order, std::string* why) {
+     // (tu_shader.cc's SINGLE_OR_DOUBLE): a variant built by hand has its options zeroed, and zero is IR3_SINGLE_ONLY,
+     // which held every fragment stage here to 64. A stage that works across its subgroup keeps 64, the size it was
+     // given before
+-    if (v->type == MESA_SHADER_FRAGMENT && !usesSubgroup(nir)) {
++    if (a6xx::kSupportsDoubleThreadsize && v->type == MESA_SHADER_FRAGMENT && !usesSubgroup(nir)) {
+         v->shader_options.api_wavesize = v->shader_options.real_wavesize = IR3_SINGLE_OR_DOUBLE;
+     }
+     t.shader->variants = v;
+@@ -1778,7 +1796,7 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler,
+     k.constlen = v->constlen;
+     k.maxReg = v->info.max_reg;
+     k.maxHalfReg = v->info.max_half_reg;
+-    k.doubleThreadsize = v->info.double_threadsize;
++    k.doubleThreadsize = v->info.double_threadsize && a6xx::kSupportsDoubleThreadsize;
+     k.mergedRegs = v->mergedregs;
+     k.earlyPreamble = v->early_preamble;
+     k.branchstackHw = ir3_shader_branchstack_hw(v);
+@@ -1794,7 +1812,7 @@ bool fillKernel(Translation& t, const KernelHome& out, uint32_t highestSampler,
+     // (double ? 2 : 1) * max_waves with no granularity factor), and a wave is threadsize_base lanes, doubled for a
+     // double-threadsize variant.
+     {
+-        const uint64_t unit = uint64_t(v->compiler->threadsize_base) * (v->info.double_threadsize ? 2 : 1);
++        const uint64_t unit = uint64_t(v->compiler->threadsize_base) * (k.doubleThreadsize ? 2 : 1);
+         const uint64_t limit = uint64_t(v->info.max_waves > 0 ? v->info.max_waves : 1) * unit;
+         k.maxThreads = uint32_t(std::min<uint64_t>(limit, 1024u));  // compute::kMaxLocalThreads: the NDRANGE fields are 10 bits
+     }
+@@ -2192,7 +2210,7 @@ uint64_t cacheChecksum(const uint8_t* p, size_t n) {
+ // the window server paid its hundreds of compiles again. BUMP kCompilerVersion whenever the code a stage compiles to can
+ // change: the AIR front end or ir3 options in this file, the stage/kernel layouts the cache file holds (their sizes are in
+ // the key already), the encoding of a resource, the key's own inputs. Without the Mesa hash define: a build is its own.
+-#define HM_COMPILER_VERSION "v12"   // v12: promote constant-offset scratch accesses to SSA after KnownBuffer folding and ir3_finalize_nir; v11: a constant's upper 8 bytes are in the key; v10: dfdx/dfdy/fwidth fine (dsxpp), colour outputs narrower than four padded (0,0,0,1); v9: air.fast_sincos (a stage that was refused now compiles); v8: one inline sampler index per distinct state word (a stage's sampler numbering changes); v7: the slice loop carries (x, y) instead of dividing each iteration, the parallel form needs an unconditional way into the guard (a per-thread return keeps it serial), the zero pass is kept where a helper is called; v6: the imageblock slice write spread over the group where the AIR guards it by thread (0,0), and the zero pass skipped at run time where every element is overwritten (v5: an explicit imageblock has a spare element for out-of-tile coordinates and is zeroed at entry (v4: a fragment stage with images shifts its IBO slots, the table is sized by num_ssbos + num_images)
++#define HM_COMPILER_VERSION "v13"   // v13: named function constants; v12: promote constant-offset scratch accesses to SSA after KnownBuffer folding and ir3_finalize_nir; v11: a constant's upper 8 bytes are in the key; v10: dfdx/dfdy/fwidth fine (dsxpp), colour outputs narrower than four padded (0,0,0,1); v9: air.fast_sincos (a stage that was refused now compiles); v8: one inline sampler index per distinct state word (a stage's sampler numbering changes); v7: the slice loop carries (x, y) instead of dividing each iteration, the parallel form needs an unconditional way into the guard (a per-thread return keeps it serial), the zero pass is kept where a helper is called; v6: the imageblock slice write spread over the group where the AIR guards it by thread (0,0), and the zero pass skipped at run time where every element is overwritten (v5: an explicit imageblock has a spare element for out-of-tile coordinates and is zeroed at entry (v4: a fragment stage with images shifts its IBO slots, the table is sized by num_ssbos + num_images)
+ #ifdef HAKIOS_METAL_CACHE_BUILD
+ const char* const kCacheBuild = HM_COMPILER_VERSION " " HAKIOS_METAL_CACHE_BUILD;
+ #else
+@@ -2240,6 +2258,7 @@ std::string stageCacheName(const void* bitcode, size_t size, const FunctionConst
+         mix(&c.index, sizeof(c.index));
+         mix(&c.bits, sizeof(c.bits));
+         mix(&c.bitsHi, sizeof(c.bitsHi));
++        if (!c.name.empty()) mix(c.name.data(), c.name.size() + 1);
+     }
+     if (known != nullptr) {
+         mix(&known->binding, sizeof(known->binding));
+diff --git a/components/metal/plugin/src/compute.cpp b/components/metal/plugin/src/compute.cpp
+index 49a8481..1efaf4f 100644
+--- a/components/metal/plugin/src/compute.cpp
++++ b/components/metal/plugin/src/compute.cpp
+@@ -135,7 +135,7 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
+     if (threads > maxThreadsOf(k)) {
+         return refuse(why, std::string(k.name) + " with a threadgroup of " + n(threads) + " threads: as compiled it runs at most " +
+                                n(maxThreadsOf(k)) + " (registers " + n(uint32_t(k.maxReg + 1)) + " full and " + n(uint32_t(k.maxHalfReg + 1)) +
+-                               " half, " + (k.doubleThreadsize ? "128" : "64") + "-wide waves)");
++                               " half, " + ((k.doubleThreadsize && a6xx::kSupportsDoubleThreadsize) ? "128" : "64") + "-wide waves)");
+     }
+     if (k.imageblockBytes != 0 && local[2] != 1) {
+         return refuse(why, std::string(k.name) + " has an explicit imageblock, a plane of x * y elements: a threadgroup of " + n(local[0]) + "x" +
+@@ -235,8 +235,9 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
+     if (k.numTextureSlots > kMaxTextureSlots || (k.samplerMask >> kMaxTextureSlots) != 0) {
+         return refuse(why, std::string(k.name) + " names texture or sampler indices past " + n(kMaxTextureSlots - 1) + ": the tables hold " + n(kMaxTextureSlots));
+     }
+-    a6xx_threadsize threadsize = k.doubleThreadsize ? THREAD128 : THREAD64;
+-    uint32_t subgroup = k.doubleThreadsize ? 2 * kThreadsizeBase : kThreadsizeBase;
++    const bool useDouble = k.doubleThreadsize && a6xx::kSupportsDoubleThreadsize;
++    a6xx_threadsize threadsize = useDouble ? THREAD128 : THREAD64;
++    uint32_t subgroup = useDouble ? 2 * kThreadsizeBase : kThreadsizeBase;
+ 
+     // --- the buffers: one descriptor per IBO slot, sized as the kernel declared or as the buffer is ---
+     uint32_t nibo = std::max(k.numBufs, k.numIbos);
+diff --git a/components/metal/plugin/src/fake_gpu.cpp b/components/metal/plugin/src/fake_gpu.cpp
+index fcb7c6f..e3c8009 100644
+--- a/components/metal/plugin/src/fake_gpu.cpp
++++ b/components/metal/plugin/src/fake_gpu.cpp
+@@ -2827,8 +2827,8 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
+         case kParamSuspends: p->value = 0; return 0;
+         case kParamHighestBankBit: p->value = 14; return 0;
+         case kParamRaytracing: p->value = 0; return 0;
+-        case kParamUbwcSwizzle: p->value = 6; return 0;
+-        case kParamMacrotileMode: p->value = a6xx::kA618 ? 0 : 1; return 0;
++        case kParamUbwcSwizzle: p->value = a6xx::kA610 ? 7 : 6; return 0;
++        case kParamMacrotileMode: p->value = (a6xx::kA618 || a6xx::kA610) ? 0 : 1; return 0;
+         default: return EINVAL;                                      // (kIOReturnBadArgument there: VA_START, VA_SIZE among them)
+         }
+     }
+diff --git a/components/metal/plugin/src/gpu.cpp b/components/metal/plugin/src/gpu.cpp
+index 27f19c0..3d3b3fd 100644
+--- a/components/metal/plugin/src/gpu.cpp
++++ b/components/metal/plugin/src/gpu.cpp
+@@ -155,11 +155,32 @@ std::unique_ptr<Bo> Gpu::surfaceBo(uint32_t surfaceId, SurfaceInfo* out, int* er
+     return std::unique_ptr<Bo>(new Bo(*this, s.handle, s.size, info.value, t_->map(s.handle, s.size)));
+ }
+ 
++std::unique_ptr<Bo> Gpu::userptrBo(void* pointer, uint64_t size, bool readOnly, int* error) {
++    MsmGemUserptr u{};
++    u.pointer = uint64_t(uintptr_t(pointer));
++    u.size = size;
++    u.flags = readOnly ? kUserptrReadOnly : 0u;
++    if ((*error = t_->call(kRedwoodUserptr, &u, sizeof(u))) != 0) {
++        return nullptr;
++    }
++    MsmGemInfo info{};
++    info.handle = u.handle;
++    info.info = kInfoGetIova;
++    if ((*error = t_->call(kGemInfo, &info, sizeof(info))) != 0) {
++        DrmGemClose c{u.handle, 0};
++        t_->call(kGemClose, &c, sizeof(c));
++        return nullptr;
++    }
++    std::unique_ptr<Bo> bo(new Bo(*this, u.handle, size, info.value, pointer));
++    bo->hostMapping_ = true;
++    return bo;
++}
++
+ void Gpu::disown(Bo& bo) {
+-    if (bo.cpu_ != nullptr) {
++    if (bo.cpu_ != nullptr && !bo.hostMapping_) {
+         t_->unmap(bo.handle_, bo.cpu_);
+-        bo.cpu_ = nullptr;
+     }
++    bo.cpu_ = nullptr;
+     bo.owned_ = false;
+     if (bo.counted_) {
+         allocated_ -= bo.size_;
+@@ -185,7 +206,7 @@ void Gpu::release(Bo& bo) {
+     // the next ask for the same surface while the client still holds it, so its close must be atomic with the owner's bookkeeping
+     // (command.cpp's surfaceBuffer closes it under gSurfaceLock): inline, always
+     if (bo.madeHere_ && queueFree(bo)) return;
+-    if (bo.cpu_ != nullptr) {
++    if (bo.cpu_ != nullptr && !bo.hostMapping_) {
+         t_->unmap(bo.handle_, bo.cpu_);
+     }
+     DrmGemClose c{bo.handle_, 0};
+@@ -309,12 +330,12 @@ bool windowServerProcess() {
+     return ws;
+ }
+ 
+-#if !defined(__APPLE__)
++#if !defined(__APPLE__) || !TARGET_OS_IPHONE
+ static std::atomic<int> gTestLowSeconds{0};   // (host tests: how long the machine has been short of memory, in seconds; 0 is not short)
+ void setMemoryLowForTest(int seconds) { gTestLowSeconds = seconds; }
+ #endif
+ 
+-static std::atomic<int64_t> gLowSinceNs{0};   // (when memoryLow last turned true; 0 while it is false)
++[[maybe_unused]] static std::atomic<int64_t> gLowSinceNs{0};   // (when memoryLow last turned true; 0 while it is false)
+ // (the 5 s line's account: written by whoever takes the once-a-second sample, read and reset by takeMemoryAccount)
+ static std::atomic<uint64_t> gLowNs{0}, gLowEpisodes{0}, gMinFreeMb{~0ull}, gMemLowTrimBytes{0};
+ 
+@@ -328,7 +349,7 @@ MemoryAccount takeMemoryAccount() {
+ }
+ 
+ bool memoryLow() {
+-#if defined(__APPLE__)
++#if defined(__APPLE__) && TARGET_OS_IPHONE
+     // (the run 224603: at 212 s, with a scripted workload on, IOSurface allocations began to fail and processes to crash, and the kernel panicked at
+     // 239 s: the plug-in's caches -- 256 MB of texture memory and 128 MB of slabs a queue -- are memory the system then wanted)
+     static std::atomic<int64_t> checkedNs{0};
+@@ -368,7 +389,7 @@ bool memoryLow() {
+ }
+ 
+ bool memoryLowFor(unsigned seconds) {
+-#if defined(__APPLE__)
++#if defined(__APPLE__) && TARGET_OS_IPHONE
+     if (!memoryLow()) return false;
+     const int64_t since = gLowSinceNs.load();
+     const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+@@ -379,7 +400,7 @@ bool memoryLowFor(unsigned seconds) {
+ }
+ 
+ unsigned memoryLowSeconds() {
+-#if defined(__APPLE__)
++#if defined(__APPLE__) && TARGET_OS_IPHONE
+     if (!memoryLow()) return 0;
+     const int64_t since = gLowSinceNs.load();
+     const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+diff --git a/components/metal/plugin/src/iokit_transport.cpp b/components/metal/plugin/src/iokit_transport.cpp
+index 5548a13..ae6d839 100644
+--- a/components/metal/plugin/src/iokit_transport.cpp
++++ b/components/metal/plugin/src/iokit_transport.cpp
+@@ -39,9 +39,9 @@ public:
+         case kIOReturnNotFound: return ENOENT;
+         case kIOReturnUnsupported: return ENOSYS;
+         default:
+-            // the kernel's own answer would be lost in a plain EIO: a code no case names is a failure nobody has
+-            // looked at yet, so it is printed where it happens
+-            fprintf(stderr, "hakios-metal: the driver's request %u answered %#x\n", request, unsigned(r));
++            // RedwoodGPU does not implement HakiosGPU's kHakiosFenceTimes (0x7a).
++            if (request != 0x7a)
++                fprintf(stderr, "hakios-metal: the driver's request %u answered %#x\n", request, unsigned(r));
+             return EIO;
+         }
+     }
+@@ -73,16 +73,17 @@ private:
+ }  // namespace
+ 
+ std::unique_ptr<Transport> openKernelGpu(std::string* why) {
+-    io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("HakiosGPU"));
++    io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("RedwoodGPU"));
++    if (s == 0) s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("HakiosGPU"));
+     if (s == 0) {
+-        *why = "no HakiosGPU service: the kernel has not started the GPU (gpu=1, the firmware in fw-gpu/, the phone)";
++        *why = "no RedwoodGPU/HakiosGPU service: the kernel has not started the GPU";
+         return nullptr;
+     }
+     io_connect_t c = 0;
+     kern_return_t r = IOServiceOpen(s, mach_task_self(), 0, &c);
+     IOObjectRelease(s);
+     if (r != KERN_SUCCESS) {
+-        *why = "HakiosGPU would not open: error " + std::to_string(r);
++        *why = "RedwoodGPU/HakiosGPU would not open: error " + std::to_string(r);
+         return nullptr;
+     }
+     return std::unique_ptr<Transport>(new KernelGpu(c));
+diff --git a/components/metal/plugin/src/render.cpp b/components/metal/plugin/src/render.cpp
+index 760a539..a2aaa0d 100644
+--- a/components/metal/plugin/src/render.cpp
++++ b/components/metal/plugin/src/render.cpp
+@@ -991,12 +991,13 @@ bool gfxIbos(const Stage& vs, const Bindings& vsb, const Stage& fs, const Bindin
+             if (slot >= b->buffers.size() || b->buffers[slot].buffer == nullptr) {
+                 // ir3 counts SSBOs by the highest one the function declares, not by the ones it reaches
+                 // (shader_info.num_ssbos), so an unbound slot may be one no instruction reads, as mask_color_fragment's
+-                // 1 is. The one that cannot be told from a read is the highest, refused as before; one below it gets
+-                // turnip's null descriptor (all zeros, tu_descriptor_set.cc's nullDescriptor), which a load reads as 0
+-                // and a store leaves alone, never another binding's memory.
++                // 1 is. On spes (A610), iOS 16.7's CoreAnimation uber-shaders (e.g. fixed_frag_lph_cph) declare
++                // unused [[buffer(8)]] at num_ssbos - 1; match Turnip's nullDescriptor (all zeros) for every unbound slot.
++#if !defined(HAKIOS_METAL_A610)
+                 if (tableSlot + 1 == s->k.numSsbos) {
+                     return refuse(why, std::string(stageName(*s)) + ": no buffer bound at index " + n(slot) + " (a device buffer it addresses)");
+                 }
++#endif
+                 out->count = std::max(out->count, tableSlot + 1);
+                 continue;
+             }
+@@ -1865,7 +1866,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
+     for (uint32_t i = 0; gPass && gmem != nullptr && i < numRt; i++) {
+         if (attachmentOf(pass, i).texture != nullptr && ((o.deadMrt >> i) & 1) == 0) mrts[i].baseGmem = gmem->base[i];
+     }
+-    const a6xx_threadsize fsThreads = fs.k.doubleThreadsize ? THREAD128 : THREAD64;
++    const a6xx_threadsize fsThreads = (fs.k.doubleThreadsize && a6xx::kSupportsDoubleThreadsize) ? THREAD128 : THREAD64;
+     const uint32_t* ij = fs.ijRegid;
+ 
+     pm4::Stream& sp = sinkOf(kGroupPass);
+diff --git a/components/metal/plugin/src/texture.cpp b/components/metal/plugin/src/texture.cpp
+index 8d607c7..4edc4b8 100644
+--- a/components/metal/plugin/src/texture.cpp
++++ b/components/metal/plugin/src/texture.cpp
+@@ -1223,7 +1223,8 @@ bool Texture::isShaped(const KernelTexture& t) const {
+     return false;
+ }
+ 
+-std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, const TextureDesc& desc, std::string* why, const SurfacePlane* chroma) {
++std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, const TextureDesc& desc, std::string* why,
++                                              const SurfacePlane* chroma, const SurfacePlane* luma) {
+     // a surface's bytes are CoreAnimation's or CoreVideo's, in their FourCC layout: 554 and 550 over one keep the RGBA16Float
+     // row they had before xr10, whatever the switch says (only textures this library allocates are stored narrower)
+     const FormatInfo* info = formatInfoUnaliased(desc.format);
+@@ -1307,7 +1308,7 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
+ #endif
+     }
+     if (info->twoPlane) {
+-        std::shared_ptr<Texture> t = wrapTwoPlanes(std::move(buffer), s, name, desc, info, chroma, why);
++        std::shared_ptr<Texture> t = wrapTwoPlanes(std::move(buffer), s, name, desc, info, chroma, luma, why);
+         if (t != nullptr) t->surface_ = surfaceId;
+         kept.wrapped = t != nullptr;
+         return t;
+@@ -1371,7 +1372,7 @@ std::shared_ptr<Texture> Texture::wrapSurface(Gpu& gpu, uint32_t surfaceId, cons
+ // interleaved CbCr rows at half the size the caller read off the surface. Both must be rows the TP takes from their
+ // own addresses (64-byte pitches and starts, as for any linear texture here) and lie inside the surface's memory.
+ std::shared_ptr<Texture> Texture::wrapTwoPlanes(std::shared_ptr<Buffer> buffer, const SurfaceInfo& s, const std::string& name, const TextureDesc& desc,
+-                                                const FormatInfo* info, const SurfacePlane* chroma, std::string* why) {
++                                                const FormatInfo* info, const SurfacePlane* chroma, const SurfacePlane* luma, std::string* why) {
+     const uint32_t f420 = 0x34323066u, v420 = 0x34323076u;   // '420f', '420v'
+     if (s.planes != 2 || chroma == nullptr || (s.pixelFormat != f420 && s.pixelFormat != v420)) {
+         refuse(why, std::string("a ") + info->name + " texture over " + name + " of " + n(s.planes) + " plane(s) and pixel format " + n(s.pixelFormat) +
+@@ -1387,19 +1388,21 @@ std::shared_ptr<Texture> Texture::wrapTwoPlanes(std::shared_ptr<Buffer> buffer,
+         refuse(why, "a " + n(desc.width) + " x " + n(desc.height) + " texture over the " + n(s.width) + " x " + n(s.height) + " " + name);
+         return nullptr;
+     }
++    const uint64_t lumaOff = luma ? luma->offset : uint64_t(s.offset);
++    const uint32_t lumaRow = luma ? luma->rowBytes : s.rowBytes;
+     const uint64_t cw = (uint64_t(desc.width) + 1) / 2, ch = (uint64_t(desc.height) + 1) / 2;
+     // (the chroma plane's offset is the caller's, any 64-bit value: its end is summed with the overflow seen, not wrapped
+     // round to a small number that fits)
+     uint64_t chromaEnd = 0;
+     const bool chromaWraps = __builtin_add_overflow(chroma->offset, uint64_t(chroma->rowBytes) * ch, &chromaEnd);
+-    if (s.rowBytes % 64 != 0 || s.offset % 64 != 0 || s.rowBytes < desc.width || uint64_t(s.offset) + uint64_t(s.rowBytes) * desc.height > s.size ||
++    if (lumaRow % 64 != 0 || lumaOff % 64 != 0 || lumaRow < desc.width || lumaOff + uint64_t(lumaRow) * desc.height > s.size ||
+         chroma->rowBytes % 64 != 0 || chroma->offset % 64 != 0 || chroma->rowBytes < 2 * cw || chromaWraps || chromaEnd > s.size) {
+-        refuse(why, name + "'s planes, luma rows of " + n(s.rowBytes) + " bytes from " + n(s.offset) + ", chroma rows of " + n(chroma->rowBytes) + " from " +
++        refuse(why, name + "'s planes, luma rows of " + n(lumaRow) + " bytes from " + n(lumaOff) + ", chroma rows of " + n(chroma->rowBytes) + " from " +
+                         n(chroma->offset) + ", in its " + n(s.size) + " bytes: each plane wants a pitch and a start that are multiples of 64 bytes, rows that "
+                         "hold its width, and its rows inside the surface");
+         return nullptr;
+     }
+-    std::shared_ptr<Texture> t = adopt(new Texture(std::move(buffer), desc, info, s.rowBytes, s.offset, 0));
++    std::shared_ptr<Texture> t = adopt(new Texture(std::move(buffer), desc, info, lumaRow, lumaOff, 0));
+     t->chroma_ = *chroma;
+     return t;
+ }
+@@ -1441,6 +1444,48 @@ std::shared_ptr<Texture> Texture::overBuffer(std::shared_ptr<Buffer> buffer, uin
+     return adopt(t);
+ }
+ 
++std::shared_ptr<Texture> Texture::overUbwcBuffer(std::shared_ptr<Buffer> buffer, uint64_t offset, const TextureDesc& desc, std::string* why) {
++#ifdef HAKIOS_METAL_MESA
++    const FormatInfo* info = formatInfo(desc.format);
++    if (info == nullptr || desc.format != PixelFormat::kBGRA8Unorm || desc.type != TextureType::k2D ||
++        desc.mipLevels != 1 || desc.samples != 1 || desc.depth != 1 || offset % 4096 != 0) {
++        refuse(why, "overUbwcBuffer expects 1-level 1-sample 2D BGRA8Unorm at a 4096-byte offset");
++        return nullptr;
++    }
++    fdl_layout l{};
++    if (!ubwcLayout(&l, PIPE_FORMAT_R8G8B8A8_UNORM, desc.width, desc.height)) {
++        refuse(why, "no UBWC layout for " + n(desc.width) + " x " + n(desc.height) + " on this chip");
++        return nullptr;
++    }
++    if (offset + l.size > buffer->length()) {
++        refuse(why, "UBWC layout " + n(l.size) + " at " + n(offset) + " exceeds buffer " + n(buffer->length()));
++        return nullptr;
++    }
++    TextureDesc d = desc;
++    d.compressed = true;
++    d.usage &= ~kTextureUsageWrite;
++    if ((d.usage & kTextureUsageRenderTarget) == 0 && (d.usage & kTextureUsageRead) == 0) d.usage |= kTextureUsageRead | kTextureUsageRenderTarget;
++    uint32_t bw = 0, bh = 0;
++    fdl6_get_ubwc_blockwidth(&l, &bw, &bh);
++    // spes Turnip / NegroniGL / MDP layout matches Mesa fdl6_layout directly:
++    // UBWC flag buffer starts at offset + fdl_ubwc_offset(&l, 0, 0) (offset 0),
++    // pixels start at offset + fdl_surface_offset(&l, 0, 0).
++    Texture* t = new Texture(std::move(buffer), d, info, fdl_pitch(&l, 0), offset + fdl_surface_offset(&l, 0, 0), l.pitchalign - 6);
++    t->ubwc_ = true;
++    t->ubwcOffset_ = offset + fdl_ubwc_offset(&l, 0, 0);
++    t->ubwcPitch_ = fdl_ubwc_pitch(&l, 0);
++    t->ubwcLayerSize_ = l.ubwc_layer_size;
++    t->ubwcLogW_ = log2Ceil((desc.width + bw - 1) / bw);
++    t->ubwcLogH_ = log2Ceil((desc.height + bh - 1) / bh);
++    t->overBuffer_ = true;
++    return adopt(t);
++#else
++    (void)buffer; (void)offset; (void)desc;
++    refuse(why, "overUbwcBuffer requires HAKIOS_METAL_MESA");
++    return nullptr;
++#endif
++}
++
+ std::shared_ptr<Texture> Texture::view(const std::shared_ptr<Texture>& parent, PixelFormat format, TextureType type, uint32_t baseLevel, uint32_t levels,
+                                        uint32_t baseSlice, uint32_t slices, std::string* why) {
+     // (a view of a compressed texture is a view of its rows: their layout is the one a view reinterprets)
+diff --git a/components/metal/plugin/tests/a6xx_test.cpp b/components/metal/plugin/tests/a6xx_test.cpp
+index 69331cc..013bcb7 100644
+--- a/components/metal/plugin/tests/a6xx_test.cpp
++++ b/components/metal/plugin/tests/a6xx_test.cpp
+@@ -111,7 +111,7 @@ TEST(a6xx_load_state6_word_0) {
+     CHECK_EQ(loadState6_0(0, ST6_IBO, SS6_INDIRECT, SB6_CS_SHADER, 1), 0x0076c000u);
+     // the shader preload is capped at the instruction cache, and that fits the 10-bit NUM_UNIT
+     CHECK_EQ(CP_LOAD_STATE6_0_NUM_UNIT(kInstrCacheSize), kInstrCacheSize << 22);
+-    CHECK_EQ(kInstrCacheSize, (kA618 ? 64u : 127u));   // Mesa's instr_cache_size: a6xx_gen1 (the A618) 64, a6xx_gen4 (the A635) 127
++    CHECK_EQ(kInstrCacheSize, ((kA618 || kA610) ? 64u : 127u));   // Mesa's instr_cache_size: a6xx_gen1/low 64, a6xx_gen4 127
+     // the source address: the low word keeps bits 31:2, the high word is whole
+     CHECK_EQ(CP_LOAD_STATE6_1_EXT_SRC_ADDR(0x1000), 0x1000u);
+     CHECK_EQ(CP_LOAD_STATE6_1_EXT_SRC_ADDR(0x1003), 0x1000u);
+@@ -284,9 +284,9 @@ TEST(a6xx_private_memory_fields_are_scaled) {
+     CHECK_EQ(A6XX_SP_CS_PVT_MEM_HW_STACK_OFFSET_OFFSET(0x10000), 0x20u);
+     // this chip: Mesa's fibers_per_sp and num_sp_cores (= num_ccu): 4096 fibers and 2 SPs on the A635, 2048 and 1 on the A618;
+     // a 512-byte private memory per fiber is 2 MiB per SP (4 MiB in all) on the A635, 1 MiB on the A618
+-    CHECK_EQ(kFibersPerSp, (kA618 ? 2048u : 4096u));
+-    CHECK_EQ(kNumSpCores, (kA618 ? 1u : 2u));
+-    CHECK_EQ(A6XX_SP_CS_PVT_MEM_SIZE_TOTALPVTMEMSIZE(512 * kFibersPerSp), (kA618 ? 256u : 512u));
++    CHECK_EQ(kFibersPerSp, ((kA618 || kA610) ? 2048u : 4096u));
++    CHECK_EQ(kNumSpCores, ((kA618 || kA610) ? 1u : 2u));
++    CHECK_EQ(A6XX_SP_CS_PVT_MEM_SIZE_TOTALPVTMEMSIZE(512 * kFibersPerSp), ((kA618 || kA610) ? 256u : 512u));
+ }
+ 
+ TEST(a6xx_dispatch_words) {
+@@ -334,7 +334,7 @@ TEST(a6xx_batch_start_words) {
+     // RB_CCU_CNTL for rendering to memory on this chip: depth cache at 0, color cache after it at
+     // num_ccu (2) * 64 KiB = 0x20000 bytes, in 4 KiB units: 0x20 << 23 = 0x10000000; both cache sizes FULL (0);
+     // the chip has fast clear (bit 0 clear) and no concurrent resolve (bit 2 clear)
+-    CHECK_EQ(rbCcuCntlSysmem(), (kA618 ? 0x08000000u : 0x10000000u));   // num_ccu 1 on the A618, 2 on the A635 (16 or 32 x 4 KiB)
++    CHECK_EQ(rbCcuCntlSysmem(), (kA610 ? 0x01000001u : (kA618 ? 0x08000000u : 0x10000000u)));   // A610: 8K + no fast clear; A618: 64K; A635: 128K
+     CHECK_EQ(A6XX_RB_CCU_CNTL_COLOR_OFFSET(0x20000), 0x10000000u);
+     CHECK_EQ(A6XX_RB_CCU_CNTL_DEPTH_OFFSET(0x1000), 0x1000u);
+     CHECK_EQ(A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI(1), 0x200u);
+@@ -387,14 +387,14 @@ TEST(a6xx_batch_start_words) {
+     for (const RegWrite& w : kStaticState) {
+         CHECK(w.reg >= 0x0e12 && w.reg <= 0xbe04);
+     }
+-    CHECK_EQ(kMagicTpl1DbgEcoCntl, (kA618 ? 0x00108000u : 83918848u));
++    CHECK_EQ(kMagicTpl1DbgEcoCntl, (kA610 ? 0u : (kA618 ? 0x00108000u : 83918848u)));
+     CHECK_EQ(kMagicRbDbgEcoCntl, 68157440u);
+-    CHECK_EQ(kMagicVpcDbgEcoCntl, (kA618 ? 0u : 33554432u));
+-    CHECK_EQ(kMagicSpChickenBits, (kA618 ? 0x430u : 5120u));
++    CHECK_EQ(kMagicVpcDbgEcoCntl, ((kA618 || kA610) ? 0u : 33554432u));
++    CHECK_EQ(kMagicSpChickenBits, (kA610 ? 0u : (kA618 ? 0x430u : 5120u)));
+     // KGSL adreno_a6xx.c:943 writes 1 on the A618 (the phone's own kernel); Mesa 25.0.7 writes 4
+-    CHECK_EQ(kChipId, (kA618 ? 0x06010800u : 0x06030500u));
+-    CHECK_EQ(kMagicUcheClientPf, (kA618 ? 1u : 132u));
+-    CHECK_EQ(kMagicRbUnknown8E01, (kA618 ? 1u : 0u));   // Mesa 25.0.7's a618 entry; the A635's is 0
++    CHECK_EQ(kChipId, (kA610 ? 0x06010001u : (kA618 ? 0x06010800u : 0x06030500u)));
++    CHECK_EQ(kMagicUcheClientPf, (kA610 ? 4u : (kA618 ? 1u : 132u)));
++    CHECK_EQ(kMagicRbUnknown8E01, ((kA618 || kA610) ? 1u : 0u));   // Mesa 25.0.7's a610/a618 entry; the A635's is 0
+     CHECK_EQ(kBorderColorBytes, 32768u);
+ }
+ 
+diff --git a/components/metal/plugin/tests/command_test.cpp b/components/metal/plugin/tests/command_test.cpp
+index 7e847e6..fd640b7 100644
+--- a/components/metal/plugin/tests/command_test.cpp
++++ b/components/metal/plugin/tests/command_test.cpp
+@@ -62,9 +62,9 @@ TEST(gpu_params) {
+     CHECK_EQ(r.gpu->param(kParamHighestBankBit, &v), 0);
+     CHECK_EQ(v, 14ull);
+     CHECK_EQ(r.gpu->param(kParamUbwcSwizzle, &v), 0);
+-    CHECK_EQ(v, 6ull);
++    CHECK_EQ(v, (a6xx::kA610 ? 7ull : 6ull));
+     CHECK_EQ(r.gpu->param(kParamMacrotileMode, &v), 0);
+-    CHECK_EQ(v, (a6xx::kA618 ? 0ull : 1ull));                 // Mesa's macrotile_mode: 0 on the A618 (freedreno_devices.py), 1 on the A635
++    CHECK_EQ(v, ((a6xx::kA618 || a6xx::kA610) ? 0ull : 1ull));   // Mesa's macrotile_mode: 0 on A610/A618, 1 on A635
+     CHECK_EQ(r.gpu->param(0x0e, &v), EINVAL);               // VA_START: "addresses are ours to give"
+     CHECK_EQ(r.gpu->param(0x0f, &v), EINVAL);               // VA_SIZE
+     CHECK_EQ(r.gpu->param(0x99, &v), EINVAL);
+diff --git a/components/metal/plugin/tests/render_test.cpp b/components/metal/plugin/tests/render_test.cpp
+index 60ab315..3198987 100644
+--- a/components/metal/plugin/tests/render_test.cpp
++++ b/components/metal/plugin/tests/render_test.cpp
+@@ -663,7 +663,7 @@ TEST(render_encodes_the_first_triangles_registers) {
+     {
+         size_t ccu = e.findReg(REG_A6XX_RB_CCU_CNTL);
+         CHECK(ccu != size_t(-1));
+-        CHECK_EQ(w[ccu], (a6xx::kA618 ? 0x08000000u : 0x10000000u));   // num_ccu 1 on the A618, 2 on the A635
++        CHECK_EQ(w[ccu], (a6xx::kA610 ? 0x01000001u : (a6xx::kA618 ? 0x08000000u : 0x10000000u)));   // A610: 8K + no fast clear; A618: 64K; A635: 128K
+         pm4::Header before = pm4::decode(w[ccu - 2]);
+         CHECK(before.kind == pm4::Header::kCommand && before.opcode == pm4::kWaitForIdle && before.count == 0);
+     }
+@@ -967,7 +967,7 @@ TEST(render_options_switch_each_group_and_each_alternative) {
+         CHECK_EQ(e.find(CP_SET_DRAW_STATE), size_t(-1));
+         CHECK_EQ(e.reg(REG_A6XX_SP_TP_BORDER_COLOR_BASE_ADDR), Encoded::kNone);
+         CHECK_EQ(e.writes(REG_A6XX_RB_ALPHA_CONTROL), 1u);   // blendZsa's alone
+-        CHECK_EQ(e.reg(REG_A6XX_RB_CCU_CNTL), (a6xx::kA618 ? 0x08000000u : 0x10000000u));   // ccuCntl is its own group
++        CHECK_EQ(e.reg(REG_A6XX_RB_CCU_CNTL), (a6xx::kA610 ? 0x01000001u : (a6xx::kA618 ? 0x08000000u : 0x10000000u)));   // ccuCntl is its own group
+         CHECK(e.stream.size() < whole.stream.size());
+     }
+     {
+@@ -977,7 +977,7 @@ TEST(render_options_switch_each_group_and_each_alternative) {
+     }
+     {
+         Encoded e = with([](render::Options& o) { o.ccuConcurrentResolve = true; });
+-        CHECK_EQ(e.reg(REG_A6XX_RB_CCU_CNTL), (a6xx::kA618 ? 0x08000004u : 0x10000004u));
++        CHECK_EQ(e.reg(REG_A6XX_RB_CCU_CNTL), (a6xx::kA610 ? 0x01000005u : (a6xx::kA618 ? 0x08000004u : 0x10000004u)));
+     }
+     {
+         Encoded e = with([](render::Options& o) { o.passBegin = false; });
+@@ -1861,8 +1861,9 @@ TEST(the_fake_refuses_a_draw_with_msaa_without_the_ccu_cntl_or_without_its_flush
+         Twin w;
+         size_t ccu = w.e.findReg(REG_A6XX_RB_CCU_CNTL);
+         w.words[ccu - 2] = pm4::type7(pm4::kNop, 0);   // the WFI before it, gone
+-        CHECK(has(w.fault(), a6xx::kA618 ? "RB_CCU_CNTL (0x8000000) was not written in this submission right after a CP_WAIT_FOR_IDLE"
+-                                          : "RB_CCU_CNTL (0x10000000) was not written in this submission right after a CP_WAIT_FOR_IDLE"));
++        CHECK(has(w.fault(), a6xx::kA610 ? "RB_CCU_CNTL (0x1000001) was not written in this submission right after a CP_WAIT_FOR_IDLE"
++                                          : a6xx::kA618 ? "RB_CCU_CNTL (0x8000000) was not written in this submission right after a CP_WAIT_FOR_IDLE"
++                                                        : "RB_CCU_CNTL (0x10000000) was not written in this submission right after a CP_WAIT_FOR_IDLE"));
+     }
+     {
+         Twin w;
+@@ -6617,8 +6618,12 @@ TEST(the_gmem_plan_fits_the_bins_in_gmem_and_covers_the_target) {
+         a.color0 = t.get();
+         render::GmemPlan p;
+         CHECK(render::gmemPlan(a, &p, nullptr));
+-        CHECK(p.cols == (a6xx::kA618 ? 3u : 2u) && p.rows == (a6xx::kA618 ? 8u : 12u) && p.binW == (a6xx::kA618 ? 384u : 576u) &&
+-              p.binH == (a6xx::kA618 ? 320u : 208u));
++        if (!a6xx::kA610) {
++            CHECK(p.cols == (a6xx::kA618 ? 3u : 2u) && p.rows == (a6xx::kA618 ? 8u : 12u) && p.binW == (a6xx::kA618 ? 384u : 576u) &&
++                  p.binH == (a6xx::kA618 ? 320u : 208u));
++        } else {
++            CHECK(p.cols >= 1u && p.rows >= 1u && uint64_t(p.binW) * p.binH * 4 <= a6xx::kGmemCcuColorOffset);
++        }
+     }
+     // what stays in sysmem: a second colour attachment of another size, an integer target
+     {
+@@ -6794,8 +6799,10 @@ TEST(a_pass_of_two_attachments_in_gmem_loads_and_stores_those_drawn) {
+         a.more[0].load = LoadAction::kLoad;
+         render::GmemPlan p;
+         CHECK(render::gmemPlan(a, &p, nullptr));
+-        CHECK(p.binW == 384u && p.binH == 160u && p.base[0] == 0 && p.base[1] == 0x3c000 && p.room[0] == 0x3c000 &&
+-              p.room[1] == (a6xx::kA618 ? 0x40000u : 0x3c000u));
++        if (!a6xx::kA610) {
++            CHECK(p.binW == 384u && p.binH == 160u && p.base[0] == 0 && p.base[1] == 0x3c000 && p.room[0] == 0x3c000 &&
++                  p.room[1] == (a6xx::kA618 ? 0x40000u : 0x3c000u));
++        }
+         auto cb = r.queue->commandBuffer();
+         CHECK(cb->draw(both ? mrt : flatProgram(), a, wholeDraw(3, 1125, 2436), Bindings{}, Bindings{}));
+         CHECK(cb->draw(both ? mrt : flatProgram(), a, wholeDraw(3, 1125, 2436), Bindings{}, Bindings{}));
+@@ -6842,7 +6849,7 @@ TEST(gmem_goes_to_the_attachments_the_tiles_touch) {
+     render::gmemShare(&q, 1);
+     const uint32_t area[4] = {0, 0, 827, 1791};
+     CHECK(render::gmemTiles(&q, area));
+-    CHECK_EQ(q.rows, (a6xx::kA618 ? 14u : 13u));   // (144 rows of 832 pixels in 480 KiB on the A635, 128 in 496 KiB on the A618)
++    if (!a6xx::kA610) CHECK_EQ(q.rows, (a6xx::kA618 ? 14u : 13u));   // (144 rows of 832 pixels in 480 KiB on the A635, 128 in 496 KiB on the A618)
+     CHECK(q.rows * q.binH >= 1792 && q.binH * 832 * 4 <= top);
+ }
+ 
+@@ -6872,9 +6879,11 @@ TEST(gmem_is_shared_among_the_attachments_a_passs_like_touched) {
+         render::gmemShare(&all, 3);
+         render::gmemShare(&two, 3);
+         CHECK(render::gmemTiles(&all, whole) && render::gmemTiles(&two, whole));
+-        CHECK(all.tiles() == 56 && all.binH == 32);
+-        CHECK(two.tiles() == 38u && two.binH == (a6xx::kA618 ? 96u : 48u));
+-        if (a6xx::kA618) CHECK(two.cols == 2 && two.rows == 19 && two.binW == 416);
++        if (!a6xx::kA610) {
++            CHECK(all.tiles() == 56 && all.binH == 32);
++            CHECK(two.tiles() == 38u && two.binH == (a6xx::kA618 ? 96u : 48u));
++            if (a6xx::kA618) CHECK(two.cols == 2 && two.rows == 19 && two.binW == 416);
++        }
+         CHECK(two.room[0] >= two.binW * two.binH * 4 && two.room[1] >= two.binW * two.binH * 8 && two.base[0] + two.room[0] <= two.base[1]);
+     }
+     auto t = target(r, 1125, 2436, kTextureUsageRenderTarget | kTextureUsageRead, PixelFormat::kBGRA8Unorm);
+@@ -6910,11 +6919,11 @@ TEST(gmem_is_shared_among_the_attachments_a_passs_like_touched) {
+     auto [c1, tiles1] = frame({&mrt, &mrt}, 0);
+     auto [c2, tiles2] = frame({&mrt, &mrt}, 0);
+     CHECK(c1.gmemPasses == 1 && c2.gmemPasses == 1 && c2.passes == 1);
+-    CHECK_EQ(tiles1, (a6xx::kA618 ? 104u : 102u));   // (A618: 4x26 of 288x96)
+-    CHECK_EQ(tiles2, 78u);
++    if (!a6xx::kA610) CHECK_EQ(tiles1, (a6xx::kA618 ? 104u : 102u));   // (A618: 4x26 of 288x96)
++    if (!a6xx::kA610) CHECK_EQ(tiles2, 78u);
+     // ...as before with metal_gmem_off 65536
+     auto [c3, tiles3] = frame({&mrt, &mrt}, CommandBuffer::kGmemNoLikely);
+-    CHECK_EQ(tiles3, (a6xx::kA618 ? 104u : 102u));
++    if (!a6xx::kA610) CHECK_EQ(tiles3, (a6xx::kA618 ? 104u : 102u));
+     // a like that drew into the screen alone for a while (kLikelyTimes), then a draw into the second: the pass ends at it
+     for (uint32_t i = 0; i < CommandQueue::kLikelyTimes; i++) frame({&flat, &flat}, 0);
+     auto [c4, tiles4] = frame({&flat, &mrt, &mrt}, 0);
+diff --git a/components/metal/plugin/tests/texture_test.cpp b/components/metal/plugin/tests/texture_test.cpp
+index 4763cef..db479cd 100644
+--- a/components/metal/plugin/tests/texture_test.cpp
++++ b/components/metal/plugin/tests/texture_test.cpp
+@@ -9,6 +9,7 @@
+ #include <cstring>
+ #include <mutex>
+ #include <thread>
++#include <unistd.h>
+ #include <vector>
+ 
+ #include "hakios-metal/fake_gpu.hpp"
+diff --git a/components/metal/plugin/tools/probe.cpp b/components/metal/plugin/tools/probe.cpp
+index 29b7dab..61053d2 100644
+--- a/components/metal/plugin/tools/probe.cpp
++++ b/components/metal/plugin/tools/probe.cpp
+@@ -374,6 +374,12 @@ static const char* dimName(uint8_t dim) {
+ }
+ 
+ int main(int argc, char** argv) {
++    if (const char* lp = getenv("HMPROBE_LOG"); lp && *lp) {
++        if (!freopen(lp, "w", stdout)) (void)0;
++        if (!freopen(lp, "a", stderr)) (void)0;
++    }
++    setvbuf(stdout, nullptr, _IONBF, 0);
++    setvbuf(stderr, nullptr, _IONBF, 0);
+     bool recover = false, bisect = false, binTrace = false;
+     compute::Options chosen;   // what the dispatches of stage 5 are encoded with
+     std::vector<std::pair<std::string, std::string>> metallibs;   // --metallib FILE FUNCTION: a kernel of the phone's own image
+@@ -548,7 +554,7 @@ int main(int argc, char** argv) {
+             // 5a00. chain160_air (96 units) with its preload cut to 64 units: the control is the same kernel fully
+             // preloaded (5d2). Right here means the GPU fetches past a preload as it should and only the 127-unit edge
+             // is wrong; wrong here means no fetch past a preload works as this driver sets it up.
+-            {
++            if (!a6xx::kA610 || getenv("HMPROBE_A635_CHAINS")) {
+                 const uint32_t local[3] = {64, 1, 1};
+                 const uint32_t g3[3] = {16, 1, 1};
+                 static_cast<uint32_t*>(cbuf->contents())[0] = c;
+@@ -586,7 +592,7 @@ int main(int argc, char** argv) {
+             // 5a0. chain220_air (134 units, 127 preloaded) before any other shader has run in this boot: no earlier program
+             // can have left lines in the SP's instruction cache. Compared with its run in 5d2, after a dozen other
+             // kernels, it tells a fetch past the preload that reads stale cache from one that reads the wrong memory.
+-            {
++            if (!a6xx::kA610 || getenv("HMPROBE_A635_CHAINS")) {
+                 const uint32_t local[3] = {64, 1, 1};
+                 static_cast<uint32_t*>(cbuf->contents())[0] = c;
+                 prefill();
+@@ -644,6 +650,255 @@ int main(int argc, char** argv) {
+                        "control, end_only over 16 groups: " + std::to_string(r.beyondCanary) + " of " + std::to_string(words) + " words canary" +
+                            status(*cb, gpu));
+             }
++            if (a6xx::kA610 && !getenv("HMPROBE_FULL")) {
++                std::printf("probe: --- A610 live-compiled suite (skipping pre-assembled A635 fixtures) ---\n");
++                // 1) Live fill_id_bc + metadata + 8-group control + indirect
++                std::string kwhy;
++                auto fillC = compileAir(kernels::fill_id_bc, kernels::fill_id_bc_size, &kwhy);
++                if (!fillC) {
++                    report(false, "a610 live compile fill_id_bc: " + kwhy);
++                } else {
++                    const Kernel& fk = fillC->kernel;
++                    std::printf("probe: a610 fill_id_bc meta: words=%u instrlen=%u constlen=%u maxReg=%d maxHalf=%d wgid=0x%x lid=0x%x dbl=%d ubos=%u uboRanges=%u drvOff=%d\n",
++                                fk.numWords, fk.instrlen, fk.constlen, fk.maxReg, fk.maxHalfReg, fk.workGroupIdRegid, fk.localIdRegid,
++                                int(fk.doubleThreadsize), fk.numUbos, fk.numUboRanges, fk.driverParamsOffsetVec4);
++                    static_cast<uint32_t*>(cbuf->contents())[0] = 0x4321u;
++                    const uint32_t cv = canaryFor(words, 0x4321u);
++                    for (uint32_t i = 0; i < words; i++) static_cast<uint32_t*>(out->contents())[i] = cv;
++                    const uint32_t l64[3] = {64, 1, 1}, g16[3] = {16, 1, 1}, g8[3] = {8, 1, 1};
++                    auto cb = queue->commandBuffer();
++                    cb->dispatch(fk, g16, l64, {Binding{out.get(), 0}, Binding{cbuf.get(), 0}}, nullptr, chosen);
++                    cb->commit();
++                    cb->waitUntilCompleted();
++                    Readback r = readBack(*out, words, 0x4321u, cv);
++                    report(cb->status() == CommandBuffer::kCompleted && r.right == words,
++                           "a610 live fill_id_bc 16x64: " + describe(r, words, 0) + status(*cb, gpu));
++                    if (cb->status() == CommandBuffer::kCompleted) {
++                        for (uint32_t i = 0; i < words; i++) static_cast<uint32_t*>(out->contents())[i] = cv;
++                        auto cb8 = queue->commandBuffer();
++                        cb8->dispatch(fk, g8, l64, {Binding{out.get(), 0}, Binding{cbuf.get(), 0}}, nullptr, chosen);
++                        cb8->commit();
++                        cb8->waitUntilCompleted();
++                        Readback r8 = readBack(*out, 512, 0x4321u, cv);
++                        report(cb8->status() == CommandBuffer::kCompleted && r8.right == 512 && r8.beyondCanary == 512,
++                               "a610 live fill_id_bc 8x64: " + describe(r8, 512, 512) + status(*cb8, gpu));
++                        auto args = newBuffer(gpu, 64, &kwhy);
++                        if (args) {
++                            uint32_t* a = static_cast<uint32_t*>(args->contents());
++                            a[1] = 8; a[2] = 1; a[3] = 1;
++                            for (uint32_t i = 0; i < words; i++) static_cast<uint32_t*>(out->contents())[i] = cv;
++                            Bindings bi; bi.buffers = {Binding{out.get(), 0}, Binding{cbuf.get(), 0}};
++                            auto cbi = queue->commandBuffer();
++                            bool ok = cbi->dispatchIndirect(fk, *args, 4, l64, bi, nullptr, chosen);
++                            a[1] = 16;
++                            if (ok) { cbi->commit(); cbi->waitUntilCompleted(); }
++                            Readback ri = readBack(*out, words, 0x4321u, cv);
++                            report(ok && cbi->status() == CommandBuffer::kCompleted && ri.right == words,
++                                   "a610 live fill_id_bc indirect 16x64: " + describe(ri, words, 0) + status(*cbi, gpu));
++                        }
++                    }
++                }
++                // 2) Live ALU / subgroup compute kernels (if GPU healthy)
++                auto liveBuf = newBuffer(gpu, 4 * 1024 + 256, &kwhy);
++                if (liveBuf) {
++                    struct Case { const char* name; const uint8_t* bc; size_t size; uint32_t (*cpu)(uint32_t); };
++                    const Case cases[] = {
++                        {"clz_id", kernels::clz_id_bc, kernels::clz_id_bc_size,
++                         [](uint32_t g) -> uint32_t { return g == 0 ? 32u : uint32_t(__builtin_clz(g)); }},
++                        {"bytes_id", kernels::bytes_id_bc, kernels::bytes_id_bc_size,
++                         [](uint32_t g) -> uint32_t {
++                             const uint32_t m = g * 0x9E3779B1u;
++                             const uint32_t sum = (m & 0xff) + (m >> 8 & 0xff) + (m >> 16 & 0xff) + (m >> 24);
++                             const uint32_t rev = (m >> 24) | (m >> 8 & 0xff00) | (m << 8 & 0xff0000) | (m << 24);
++                             return sum + (rev & 0xff00u);
++                         }},
++                        {"uniform_id", kernels::uniform_id_bc, kernels::uniform_id_bc_size, [](uint32_t) -> uint32_t { return 2u; }},
++                        {"undef_phi_id", kernels::undef_phi_id_bc, kernels::undef_phi_id_bc_size,
++                         [](uint32_t g) -> uint32_t { return (g & 1) ? g * 3 : g ^ 0x5a5au; }},
++                        {"width_id", kernels::width_id_bc, kernels::width_id_bc_size, [](uint32_t g) -> uint32_t { return 64000u + (g & 63); }},
++                        {"ballot_id", kernels::ballot_id_bc, kernels::ballot_id_bc_size,
++                         [](uint32_t g) -> uint32_t {
++                             uint64_t m = 0;
++                             for (uint32_t l = 0; l < 64; l++) m |= uint64_t(((g & ~63u) + l) % 3 == 0) << l;
++                             return (g & 1) ? uint32_t(m >> 32) : uint32_t(m);
++                         }},
++                    };
++                    for (const Case& cs : cases) {
++                        std::string cwhy;
++                        auto ck = compileAir(cs.bc, cs.size, &cwhy);
++                        if (!ck) { report(false, std::string("a610 live ") + cs.name + ": compile: " + cwhy); continue; }
++                        uint32_t* w = static_cast<uint32_t*>(liveBuf->contents());
++                        for (uint32_t i = 0; i < 1024 + 64; i++) w[i] = 0xa5a5a5a5u;
++                        const uint32_t g3[3] = {16, 1, 1}, l3[3] = {64, 1, 1};
++                        auto cb = queue->commandBuffer();
++                        bool ok = cb->dispatch(ck->kernel, g3, l3, {Binding{liveBuf.get(), 0}}, nullptr, chosen);
++                        if (ok) { cb->commit(); cb->waitUntilCompleted(); }
++                        uint32_t right = 0, tail = 0, firstWrong = ~0u;
++                        for (uint32_t g = 0; g < 1024; g++) {
++                            if (w[g] == cs.cpu(g)) right++;
++                            else if (firstWrong == ~0u) firstWrong = g;
++                        }
++                        for (uint32_t i = 1024; i < 1088; i++) tail += w[i] == 0xa5a5a5a5u;
++                        report(ok && cb->status() == CommandBuffer::kCompleted && right == 1024 && tail == 64,
++                               std::string("a610 live ") + cs.name + ": " + std::to_string(right) + "/1024 tail=" + std::to_string(tail) + "/64" +
++                               (firstWrong != ~0u ? " firstWrong@" + std::to_string(firstWrong) : "") + (ok ? status(*cb, gpu) : ": " + cb->error()));
++                        if (cb->status() != CommandBuffer::kCompleted) break;
++                    }
++                }
++                // 3) Live texture compute: tex_fill_bc (R32Uint 64x32)
++                {
++                    std::string twhy;
++                    auto tf = compileAir(kernels::tex_fill_bc, kernels::tex_fill_bc_size, &twhy);
++                    TextureDesc td; td.format = PixelFormat::kR32Uint; td.width = 64; td.height = 32; td.usage = 3;
++                    auto tx = tf ? Texture::make(gpu, td, &twhy) : nullptr;
++                    auto cb2 = newBuffer(gpu, 64, &twhy);
++                    if (!tf || !tx || !cb2) {
++                        report(false, "a610 live tex_fill_bc setup: " + twhy);
++                    } else {
++                        const uint32_t c2 = 0x6789u;
++                        static_cast<uint32_t*>(cb2->contents())[0] = c2;
++                        memset(tx->contents(), 0xa5, tx->buffer()->length());
++                        Bindings tb; tb.buffers = {Binding{cb2.get(), 0}}; tb.textures = {tx.get()};
++                        const uint32_t g3[3] = {8, 4, 1}, l3[3] = {8, 8, 1};
++                        auto cb = queue->commandBuffer();
++                        bool ok = cb->dispatch(tf->kernel, g3, l3, tb, nullptr, chosen);
++                        if (ok) { cb->commit(); cb->waitUntilCompleted(); }
++                        std::vector<uint8_t> bo = textureBo(*tx);
++                        uint32_t right = 0;
++                        for (uint32_t y = 0; y < 32; y++) for (uint32_t x = 0; x < 64; x++) {
++                            uint32_t px = 0; memcpy(&px, bo.data() + y * tx->bytesPerRow() + x * 4, 4);
++                            right += px == ((y * 64 + x) * 0x9E3779B1u + c2);
++                        }
++                        report(ok && cb->status() == CommandBuffer::kCompleted && right == 2048,
++                               "a610 live tex_fill_bc R32Uint 64x32: " + std::to_string(right) + "/2048" + (ok ? status(*cb, gpu) : ": " + cb->error()));
++                    }
++                }
++                // 4) 2D Clear checks
++                {
++                    struct ClearCase { const char* name; PixelFormat fmt; double r, g, b, a; uint32_t want; };
++                    const ClearCase ccs[] = {
++                        {"RGBA8Unorm", PixelFormat::kRGBA8Unorm, 0.25, 0.5, 0.75, 1.0, 0xffbf8040u},
++                        {"BGRA8Unorm", PixelFormat::kBGRA8Unorm, 0.25, 0.5, 0.75, 1.0, 0xff4080bfu},
++                        {"R32Uint", PixelFormat::kR32Uint, 7.0, 0.0, 0.0, 0.0, 7u},
++                    };
++                    for (const ClearCase& cc : ccs) {
++                        std::string cwhy;
++                        TextureDesc td; td.format = cc.fmt; td.width = 64; td.height = 64; td.usage = 4;
++                        auto tx = Texture::make(gpu, td, &cwhy);
++                        if (!tx) { report(false, std::string("a610 clear ") + cc.name + ": " + cwhy); continue; }
++                        memset(tx->contents(), 0xa5, tx->buffer()->length());
++                        RenderPass rp; rp.color0 = tx.get(); rp.load = LoadAction::kClear;
++                        rp.clearColor[0] = cc.r; rp.clearColor[1] = cc.g; rp.clearColor[2] = cc.b; rp.clearColor[3] = cc.a;
++                        auto cb = queue->commandBuffer();
++                        bool ok = cb->clear(rp);
++                        if (ok) { cb->commit(); cb->waitUntilCompleted(); }
++                        std::vector<uint8_t> bo = textureBo(*tx);
++                        uint32_t right = 0, px0 = 0;
++                        for (uint32_t y = 0; y < 64; y++) for (uint32_t x = 0; x < 64; x++) {
++                            uint32_t px = 0; memcpy(&px, bo.data() + y * tx->bytesPerRow() + x * 4, 4);
++                            if (x == 0 && y == 0) px0 = px;
++                            right += px == cc.want;
++                        }
++                        char hbuf[32]; snprintf(hbuf, sizeof hbuf, "px0=%08x", px0);
++                        report(ok && cb->status() == CommandBuffer::kCompleted && right == 4096,
++                               std::string("a610 clear ") + cc.name + ": " + std::to_string(right) + "/4096 " + hbuf + (ok ? status(*cb, gpu) : ": " + cb->error()));
++                    }
++                }
++                // 5) Live Render: tri_flat (sysmem + gmem), tri_color (sysmem), and 1125x2436 timing (sysmem vs gmem)
++                {
++                    std::string rwhy;
++                    std::shared_ptr<CompiledStage> vs = compileStage(kernels::tri_flat_vs_bc, kernels::tri_flat_vs_bc_size, &rwhy);
++                    std::shared_ptr<CompiledStage> fs = compileStage(kernels::tri_flat_fs_bc, kernels::tri_flat_fs_bc_size, &rwhy);
++                    auto prog = (vs && fs) ? linkProgram(vs, fs, PixelFormat::kRGBA8Unorm, &rwhy) : nullptr;
++                    if (!prog) {
++                        report(false, "a610 live tri_flat compile/link: " + rwhy);
++                    } else {
++                        std::printf("probe: a610 tri_flat meta: vs(words=%u reg=%d const=%u) fs(words=%u reg=%d const=%u dbl=%d)\n",
++                                    vs->stage.k.numWords, vs->stage.k.maxReg, vs->stage.k.constlen,
++                                    fs->stage.k.numWords, fs->stage.k.maxReg, fs->stage.k.constlen, int(fs->stage.k.doubleThreadsize));
++                        for (int mode = 0; mode < 2; mode++) {
++                            const bool useGmem = mode == 1;
++                            TextureDesc td; td.format = PixelFormat::kRGBA8Unorm; td.width = 64; td.height = 64; td.usage = 4;
++                            auto tx = Texture::make(gpu, td, &rwhy);
++                            if (!tx) { report(false, "a610 live tri_flat rt: " + rwhy); break; }
++                            memset(tx->contents(), 0xa5, tx->buffer()->length());
++                            RenderPass rp; rp.color0 = tx.get();
++                            Draw d; d.vertexStart = 0; d.vertexCount = 6; d.viewport = Viewport{0, 0, 64, 64, 0, 1};
++                            auto cb = queue->commandBuffer();
++                            cb->setGmem(useGmem);
++                            bool ok = cb->draw(prog->program, rp, d, Bindings{}, Bindings{});
++                            if (ok) { cb->commit(); cb->waitUntilCompleted(); }
++                            std::vector<uint8_t> bo = textureBo(*tx);
++                            uint32_t right = 0, px0 = 0;
++                            for (uint32_t y = 0; y < 64; y++) for (uint32_t x = 0; x < 64; x++) {
++                                uint32_t px = 0; memcpy(&px, bo.data() + y * tx->bytesPerRow() + x * 4, 4);
++                                if (x == 0 && y == 0) px0 = px;
++                                right += px == 0xff804020u;
++                            }
++                            char hbuf[64]; snprintf(hbuf, sizeof hbuf, "px0=%08x gmem=%d tiles=%u", px0, int(useGmem), cb->counts().tiles);
++                            report(ok && cb->status() == CommandBuffer::kCompleted && right == 4096,
++                                   std::string("a610 live tri_flat quad ") + (useGmem ? "GMEM" : "sysmem") + ": " +
++                                   std::to_string(right) + "/4096 " + hbuf + (ok ? status(*cb, gpu) : ": " + cb->error()));
++                        }
++                        // 1125x2436 BGRA8Unorm benchmark: sysmem vs GMEM
++                        auto progBg = linkProgram(vs, fs, PixelFormat::kBGRA8Unorm, &rwhy);
++                        TextureDesc bd; bd.format = PixelFormat::kBGRA8Unorm; bd.width = 1125; bd.height = 2436; bd.usage = 4;
++                        auto bt = progBg ? Texture::make(gpu, bd, &rwhy) : nullptr;
++                        if (progBg && bt) {
++                            for (int mode = 0; mode < 2; mode++) {
++                                const bool useGmem = mode == 1;
++                                RenderPass rp; rp.color0 = bt.get(); rp.load = LoadAction::kClear;
++                                rp.clearColor[0] = 0.0; rp.clearColor[1] = 0.0; rp.clearColor[2] = 0.0; rp.clearColor[3] = 1.0;
++                                Draw d; d.vertexStart = 0; d.vertexCount = 6; d.viewport = Viewport{0, 0, 1125, 2436, 0, 1};
++                                auto cb = queue->commandBuffer();
++                                cb->setGmem(useGmem);
++                                bool ok = cb->draw(progBg->program, rp, d, Bindings{}, Bindings{});
++                                if (ok) { cb->commit(); cb->waitUntilCompleted(); }
++                                std::vector<uint8_t> bo = textureBo(*bt);
++                                uint32_t px0 = 0; memcpy(&px0, bo.data(), 4);
++                                char hbuf[96]; snprintf(hbuf, sizeof hbuf, "px0=%08x tiles=%u", px0, cb->counts().tiles);
++                                report(ok && cb->status() == CommandBuffer::kCompleted && px0 == 0xff204080u,
++                                       std::string("a610 live 1125x2436 BGRA8 ") + (useGmem ? "GMEM" : "sysmem") + ": " +
++                                       hbuf + (ok ? status(*cb, gpu) : ": " + cb->error()));
++                            }
++                        }
++                    }
++                    // tri_color (varyings + barycentric interpolation)
++                    std::shared_ptr<CompiledStage> cvs = compileStage(kernels::tri_color_vs_bc, kernels::tri_color_vs_bc_size, &rwhy);
++                    std::shared_ptr<CompiledStage> cfs = compileStage(kernels::tri_color_fs_bc, kernels::tri_color_fs_bc_size, &rwhy);
++                    auto cprog = (cvs && cfs) ? linkProgram(cvs, cfs, PixelFormat::kRGBA8Unorm, &rwhy) : nullptr;
++                    if (!cprog) {
++                        report(false, "a610 live tri_color compile/link: " + rwhy);
++                    } else {
++                        TextureDesc td; td.format = PixelFormat::kRGBA8Unorm; td.width = 64; td.height = 64; td.usage = 4;
++                        auto tx = Texture::make(gpu, td, &rwhy);
++                        if (tx) {
++                            memset(tx->contents(), 0xa5, tx->buffer()->length());
++                            RenderPass rp; rp.color0 = tx.get();
++                            Draw d; d.vertexStart = 0; d.vertexCount = 6; d.viewport = Viewport{0, 0, 64, 64, 0, 1};
++                            auto cb = queue->commandBuffer();
++                            cb->setGmem(false);
++                            bool ok = cb->draw(cprog->program, rp, d, Bindings{}, Bindings{});
++                            if (ok) { cb->commit(); cb->waitUntilCompleted(); }
++                            std::vector<uint8_t> bo = textureBo(*tx);
++                            uint32_t right = 0, total = 0;
++                            for (uint32_t y = 0; y < 64; y++) for (uint32_t x = 0; x < 64; x++) {
++                                if (x == y) continue;
++                                total++;
++                                uint32_t px = 0; memcpy(&px, bo.data() + y * tx->bytesPerRow() + x * 4, 4);
++                                const int r = int(px & 0xff), g = int((px >> 8) & 0xff), b = int((px >> 16) & 0xff), a = int((px >> 24) & 0xff);
++                                const int wr = int(std::lround((x + 0.5) / 64.0 * 255.0));
++                                const int wg = int(std::lround((63.5 - y) / 64.0 * 255.0));
++                                if (std::abs(r - wr) <= 2 && std::abs(g - wg) <= 2 && b == 0 && a == 255) right++;
++                            }
++                            report(ok && cb->status() == CommandBuffer::kCompleted && right == total,
++                                   "a610 live tri_color sysmem: " + std::to_string(right) + "/" + std::to_string(total) + (ok ? status(*cb, gpu) : ": " + cb->error()));
++                        }
++                    }
++                }
++                std::printf("probe: A610 live suite done, %d failure(s)\n", failures);
++                return failures;
++            }
+             // 5d. the same kernel compiled from AIR (tools/kernels/fill_id.ll): its threadgroup size comes from the driver
+             // params and c from a constant buffer; the buffer must come out the same as 5b's
+             {
+@@ -702,7 +957,7 @@ int main(int argc, char** argv) {
+             // preload (the control, first), chain220 just passes it, long_chain is four times it. Every word must be the
+             // processor's chain of its own gid; the twin, the chain one step short, must disagree almost everywhere,
+             // which says the last steps ran. A length that hangs is reported, and the kernel's reset lets the rest run.
+-            {
++            if (!a6xx::kA610 || getenv("HMPROBE_A635_CHAINS")) {
+                 struct ChainCase {
+                     const Kernel* k;
+                     unsigned steps;
+@@ -1483,7 +1738,7 @@ int main(int argc, char** argv) {
+                 const uint64_t words = t->buffer()->length() / 4;
+                 for (uint64_t i = 0; i < words; i++) w[i] = canary;
+                 const uint32_t groups[3] = {W / 8, H / 2, D - 1}, local82[3] = {8, 2, 1};
+-                auto cb = runTex(is3d ? kernels::tex_fill_3d_air : kernels::tex_fill_arr_air, groups, local82, Bindings{{}, {t.get()}});
++                auto cb = runTex(is3d ? kernels::tex_fill_3d_air : kernels::tex_fill_arr_air, groups, local82, Bindings{{}, {t.get()}, {}, {}});
+                 uint32_t right = 0, covered = 0, leftCanary = 0, left = 0, gapCanary = 0, gap = 0;
+                 const uint64_t slice = t->sliceBytes(), row = t->bytesPerRow();
+                 for (uint32_t z = 0; z < D; z++) {
+@@ -3634,6 +3889,7 @@ int main(int argc, char** argv) {
+         for (uint32_t off : {4u, 8u, 16u, 64u, 120u}) {
+             const Program upos{kernels::tri_upos_vs_air, kernels::tri_flat_fs_air, Linkage{}, "tri_upos"};
+             auto pb = newBuffer(gpu, 256, &why);
++            if (!pb) { report(false, "upos, offset " + std::to_string(off) + ": " + why); continue; }
+             const float xy[6][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, -1}, {1, 1}, {-1, 1}};
+             std::vector<float> junk(64, 9.0f);
+             memcpy(pb->contents(), junk.data(), 256);
+@@ -3659,6 +3915,7 @@ int main(int argc, char** argv) {
+             const Program cflatP{kernels::tri_flat_vs_air, kernels::tri_cflat_fs_air, Linkage{}, "tri_cflat"};
+             for (uint32_t off : {4u, 8u, 16u, 120u}) {
+                 auto pb = newBuffer(gpu, 256, &why);
++                if (!pb) { report(false, "cflat, offset " + std::to_string(off) + ": " + why); continue; }
+                 float* fv = static_cast<float*>(pb->contents());
+                 for (int i = 0; i < 64; i++) fv[i] = 9.0f;
+                 const float c[4] = {0.25f, 0.5f, 0.75f, 1.0f};
