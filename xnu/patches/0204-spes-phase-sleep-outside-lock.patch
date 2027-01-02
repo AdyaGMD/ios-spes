@@ -1,0 +1,35 @@
+spes: move sweet_fb_other_submit() (spesphase_ms IOSleep) outside gGPULock and fSubmitLock
+
+Previously sweet_fb_other_submit() ran before IOLockUnlock(gGPULock), so spesphase_ms's
+IOSleep() stalled backboardd's commit() by 6.0-10.7 ms in b141-k0203-phase10.
+
+diff --git a/iokit/Kernel/arm/RedwoodGPU.cpp b/iokit/Kernel/arm/RedwoodGPU.cpp
+--- a/iokit/Kernel/arm/RedwoodGPU.cpp
++++ b/iokit/Kernel/arm/RedwoodGPU.cpp
+@@ -1185,6 +1185,7 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 	struct msm_gem_submit_cmd * cmds = NULL;
+ 	struct gpu_buffer ** resolved = NULL;
+ 	bool useScratch = false;
++	bool callOtherSubmit = false;
+ 	uint64_t addresses[GPU_SUBMIT_CMDS];
+ 	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
+ 	uint64_t began, nanos, again;
+@@ -1418,7 +1419,7 @@ RedwoodGPUUserClient::submit(struct msm_gem_submit * request)
+ 		char sname[32];
+ 		proc_selfname(sname, sizeof(sname));
+ 		if (strcmp(sname, "backboardd") != 0) {
+-			sweet_fb_other_submit();
++			callOtherSubmit = true;
+ 		}
+ 	}
+ 	if (gpu_log && request->fence != 0) {
+@@ -1512,6 +1513,9 @@ out:
+ 		if (resolved != NULL) {
+ 			IODelete(resolved, struct gpu_buffer *, request->nr_bos);
+ 		}
+ 	}
++	if (callOtherSubmit) {
++		sweet_fb_other_submit();
++	}
+ 	return ret;
+ }

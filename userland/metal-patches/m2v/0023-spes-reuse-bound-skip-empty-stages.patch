@@ -1,0 +1,44 @@
+spes: clear Bound Vecs in place across render passes instead of reallocating, and skip empty Object/Mesh stage refresh
+
+--- a/crates/metal2vulkan-runtime/src/render/bound.rs
++++ b/crates/metal2vulkan-runtime/src/render/bound.rs
+@@ -85,10 +85,17 @@
+     /// Follow `command_buffer`: where the record is another's, it begins again, empty.
+     pub(super) fn follow(&mut self, command_buffer: vk::CommandBuffer) {
+         if self.command_buffer != command_buffer {
+-            *self = Bound {
+-                command_buffer,
+-                ..Bound::default()
+-            };
++            self.command_buffer = command_buffer;
++            self.pipeline = vk::Pipeline::null();
++            self.sets_layout = vk::PipelineLayout::null();
++            self.sets.clear();
++            self.push_layout = vk::PipelineLayout::null();
++            self.pushes.clear();
++            self.push_bytes.clear();
++            self.vertex.clear();
++            self.index = None;
++            self.set.clear();
++            self.values = None;
+         }
+     }
+ 
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -4390,6 +4390,15 @@
+             (Stage::Object, pass_start.or(Stage::Object, &self.object)),
+             (Stage::Mesh, pass_start.or(Stage::Mesh, &self.mesh)),
+         ] {
++            if matches!(stage, Stage::Object | Stage::Mesh)
++                && table.buffers.is_empty()
++                && table.bytes.is_empty()
++                && table.textures.is_empty()
++                && table.samplers.is_empty()
++                && !state.stages.contains_key(&stage)
++            {
++                continue;
++            }
+             let kept = state.stages.entry(stage).or_default();
+             table.refresh_reading(kept, (stage, interface), maps, &mut reshape);
+         }
