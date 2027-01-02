@@ -1,0 +1,338 @@
+spes: SPES_BG_CACHE=1 caches identical App Library blurred backdrop (ENC 7814..7819 -> pair[0]).
+
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -629,6 +629,10 @@
+  EncodedWork encodedWork;   // the command buffer's single encoder thread, not global counter deltas
+  uint64_t createdUs;
+  bool spesAfterBar;
++ bool spesBgSkip,spesBgDone;
++ id __unsafe_unretained spesBgSrc,spesBgT1,spesBgT2,spesBgT3,spesBgT4,spesBgCand;
++ uint64_t spesBgCandHash;
++ size_t spesBgCandCount;
+ }
+ @property(nonatomic) NmbCommandBuffer *handle;
+ @property(nonatomic,strong) NBQueue *queue;
+@@ -951,6 +955,17 @@
+ static NBRenderPipeline *__strong gSpesCube[2],*__strong gSpesPlain[2];    // [0] with dither, [1] without
+ static NBRenderPipeline *__strong gSpesPlainOver[2];
+ static std::atomic<uint64_t> gSpesSmall{0},gSpesSmallNot{0};
++static bool spesBgCacheOn() {
++ static const bool on=[]{const char *v=getenv("SPES_BG_CACHE");return v && *v=='1' && !strcmp(getprogname(),"backboardd");}();
++ return on;
++}
++static struct {
++ bool valid;
++ uint64_t hash,streak,hits,misses,smallHits,aborts,cool;
++ size_t count;
++ NSUInteger w,h;
++ id<MTLTexture> __strong pair0;
++} gBgCache;
+ static void spesCubeKnow(NSString *what,NBRenderPipeline *state) {
+  static NSString *const names[6]={@"PBGRAXm_TimgA2Xhfn_IsrcCcl",@"PBGRAXm_TimgA2Xhf_IsrcCcl",@"PBGRAXm_TimgA2Xhfn_Isrc",@"PBGRAXm_TimgA2Xhf_Isrc",
+   @"PBGRABsovXm_TimgA2Xhfn_Isrc",@"PBGRABsovXm_TimgA2Xhf_Isrc"};
+@@ -966,14 +981,15 @@
+ }
+ @interface NBRenderEncoder : NBEncoder {
+  @public
+- NmbRenderPassDescriptor _pass;bool _again,_odd,_second,_spesDrew,_spesDrop,_spesLazy,_spesC1Cleared;   // what the pass was begun with; may be begun again; state not kept in _now; second attachment used; a draw was issued; dropped tiny bar blur pass; deferred post-bar pass; c1 cleared by TatcA2S1Xhf
++ NmbRenderPassDescriptor _pass;bool _again,_odd,_second,_spesDrew,_spesDrop,_spesLazy,_spesC1Cleared,_spesBgHold;   // what the pass was begun with; may be begun again; state not kept in _now; second attachment used; a draw was issued; dropped tiny bar blur pass; deferred post-bar pass; c1 cleared by TatcA2S1Xhf; holding draws for bg blur cache
+  MTLScissorRect _spesC1Clip;
++ id __unsafe_unretained _spesC0Tex;
+  uint64_t _spesW,_spesH;int _spesLoad0,_spesStore0;
+  uint64_t _cull,_winding,_fill;bool _rasterSent;
+  int _wall;                                   // 0: no, 1: the pass's first draws are looked at
+  bool _wallHolding;
+  @private
+- std::vector<SpesWallDraw> _held;std::vector<uint64_t> _wallKeys,_wallGoal;size_t _wallBig;SpesState _now;
++ std::vector<SpesWallDraw> _held,_bgHeld;std::vector<uint64_t> _wallKeys,_wallGoal;size_t _wallBig;SpesState _now;
+  BOOL _skipDraws;   // NegroniMetal: the last pipeline setting was refused, so the runtime still holds the one before
+  std::vector<SpesFill> _fills;
+  NBRenderPipeline *_pipeline;
+@@ -982,6 +998,7 @@
+  MTLScissorRect _scissor;MTLViewport _viewport;BOOL _scissorSet,_viewportSet;
+ }
+ - (void)spesFlush;
++- (void)spesBgFlush;
+ @end
+ @implementation NBRenderEncoder
+ - (bool)spesMaterialize {
+@@ -998,9 +1015,78 @@
+  NmbEncoder *h=nmb_render_encoder_new(cb.handle,&_pass);
+  if(!h){[cb refuse:[@"renderCommandEncoder: " stringByAppendingString:lastError()]];return false;}
+  self.handle=h;
++ if(_rasterSent)nmb_render_set_raster(self.handle,_cull,_winding,_fill);
+  [self spesApply:_now];
+  return true;
+ }
++- (uint64_t)spesBgHashDraws:(const std::vector<SpesWallDraw> &)draws {
++ uint64_t h=14695981039346656037ull;
++ const auto add=[&h](const void *p,size_t n){const uint8_t *b=(const uint8_t *)p;for(size_t i=0;i<n;i++)h=(h^b[i])*1099511628211ull;};
++ const size_t cnt=draws.size();add(&cnt,sizeof cnt);
++ for(const SpesWallDraw &w:draws) {
++  const void *pipe=(__bridge const void *)w.state.pipeline;add(&pipe,sizeof pipe);
++  add(&w.draw.type,sizeof w.draw.type);add(&w.draw.count,sizeof w.draw.count);
++  const void *t3=(__bridge const void *)w.state.texture[3];add(&t3,sizeof t3);
++  if(w.state.texture[3]){const uint32_t v=w.state.texture[3].spesVersion;add(&v,sizeof v);}
++  add(&w.state.scissor,sizeof w.state.scissor);add(&w.state.scissorSet,sizeof w.state.scissorSet);
++  const size_t fb=w.state.fragment[1].bytes.size();add(&fb,sizeof fb);
++  if(fb)add(w.state.fragment[1].bytes.data(),fb);
++  float box[4]={0,0,0,0};
++  const SpesState saved=_now;NBRenderPipeline *sp=_pipeline;NBBuffer *sv=_vertices;NSUInteger svo=_verticesOffset;
++  _now=w.state;_pipeline=w.state.pipeline;_vertices=w.state.vertex[1].buffer;_verticesOffset=w.state.vertex[1].offset;
++  if([self spesBox:box of:w.draw])add(box,sizeof box);
++  _now=saved;_pipeline=sp;_vertices=sv;_verticesOffset=svo;
++ }
++ return h?h:1;
++}
++- (void)spesBgFlush {
++ if(!_spesBgHold)return;
++ _spesBgHold=false;
++ std::vector<SpesWallDraw> draws;draws.swap(_bgHeld);
++ if(![self spesMaterialize])return;
++ [self spesWallOpen];
++ const SpesState savedNow=_now;NBRenderPipeline *savedP=_pipeline;NBBuffer *savedV=_vertices;NSUInteger savedVO=_verticesOffset;
++ MTLScissorRect savedSc=_scissor;BOOL savedScSet=_scissorSet;MTLViewport savedVp=_viewport;BOOL savedVpSet=_viewportSet;
++ for(const SpesWallDraw &w:draws) {
++  _now=w.state;_pipeline=w.state.pipeline;_vertices=w.state.vertex[1].buffer;_verticesOffset=w.state.vertex[1].offset;
++  _scissor=w.state.scissor;_scissorSet=w.state.scissorSet;_viewport=w.state.viewport;_viewportSet=w.state.viewportSet;
++  [self spesApply:w.state];
++  if([self spesWall:w.draw instances:1])continue;
++  if([self spesHold:w.draw instances:1])continue;
++  [self spesNoteSecond:w.state.pipeline scissor:w.state.scissor scissorSet:w.state.scissorSet];
++  [self spesApply:w.state];
++  if(![self spesIssue:w.draw])noteSkipped([@"bg held draw: " stringByAppendingString:lastError()],true);
++ }
++ _now=savedNow;_pipeline=savedP;_vertices=savedV;_verticesOffset=savedVO;
++ _scissor=savedSc;_scissorSet=savedScSet;_viewport=savedVp;_viewportSet=savedVpSet;
++ [self spesApply:_now];
++}
++- (bool)spesBgTrackBlur:(const SpesDraw &)d {
++ if(!spesBgCacheOn())return false;
++ NBCommandBuffer *cb=self.commandBuffer;
++ const bool match284=(_spesW==284 && _spesH==611);
++ const bool match76=(_spesW==76 && _spesH==158);
++ const bool match288=(_spesW==288 && _spesH==615);
++ if(!match284 && !match76 && !match288)return false;
++ id t3=_now.texture[3];
++ if(!t3) {
++  // draw 0 of 76x158 / 288x615 is a clear/mask quad (PBGRAXm_A2Xhf) with no t3 before draw 1 reads the blur chain
++  if(cb->spesBgSkip && ((match76 && cb->spesBgT1) || (match288 && cb->spesBgT2)))return true;
++  return false;
++ }
++ if(cb->spesBgSkip) {
++  if(match284 && t3==cb->spesBgSrc){cb->spesBgT1=_spesC0Tex;_spesDrop=true;return true;}
++  if(match76 && t3==cb->spesBgT1){cb->spesBgT2=_spesC0Tex;_spesDrop=true;return true;}
++  if(match288 && t3==cb->spesBgT2){cb->spesBgT3=_spesC0Tex;_spesDrop=true;return true;}
++  if(match284 && t3==cb->spesBgT3){cb->spesBgT4=_spesC0Tex;_spesDrop=true;return true;}
++ } else if(cb->spesBgCand) {
++  if(match284 && t3==cb->spesBgCand){cb->spesBgT1=_spesC0Tex;}
++  if(match76 && t3==cb->spesBgT1){cb->spesBgT2=_spesC0Tex;}
++  if(match288 && t3==cb->spesBgT2){cb->spesBgT3=_spesC0Tex;}
++  if(match284 && t3==cb->spesBgT3){cb->spesBgT4=_spesC0Tex;}
++ }
++ return false;
++}
+ // What is bound, as long as the pass's first draws are looked at.
+ - (void)buffer:(id<MTLBuffer>)b offset:(NSUInteger)o index:(NSUInteger)i stage:(uint32_t)stage {
+  if(_spesDrop)return;
+@@ -1038,6 +1124,7 @@
+  [super fence:fence stages:stages update:update];
+ }
+ - (void)spesApply:(const SpesState &)st {
++ if(!self.handle)return;
+  if(st.pipeline)nmb_render_set_pipeline(self.handle,st.pipeline.handle);
+  for(unsigned i=0;i<8;i++) {
+   for(uint32_t stage=1;stage<3;stage++) {
+@@ -1221,23 +1308,47 @@
+  }
+  if([self spesHold:d instances:1])return true;
+  NBCommandBuffer *commands=self.commandBuffer;
+- nmb_render_color_unused(self.handle,1);
+- NmbEncoder *ended=self.handle;self.handle=nullptr;
+- if(![self check:nmb_encoder_end(ended) what:"end before the colour table"])return true;
+- MTLRenderPassDescriptor *small=[MTLRenderPassDescriptor renderPassDescriptor];
+- for(unsigned i=0;i<2;i++){small.colorAttachments[i].texture=pair[i];small.colorAttachments[i].loadAction=MTLLoadActionClear;small.colorAttachments[i].storeAction=i?MTLStoreActionDontCare:MTLStoreActionStore;}
+- NBRenderEncoder *e=(NBRenderEncoder *)[(id<MTLCommandBuffer>)commands renderCommandEncoderWithDescriptor:small];
+- if(e) {
+-  SpesState st=_now;st.pipeline=cube;st.vertex[1].buffer=(NBBuffer *)spesCopied(first.data(),first.size());st.vertex[1].offset=0;
+-  st.viewport.originX=st.viewport.originY=0;st.viewport.width=w;st.viewport.height=h;st.scissor=MTLScissorRect{0,0,w,h};
+-  if(spesDrawsFile())e->spesPipe="SMALL colour table";
+-  [e spesApply:st];[e spesIssue:SpesDraw{MTLPrimitiveTypeTriangle,0,6,nil,MTLIndexTypeUInt16,0,0}];[(id<MTLRenderCommandEncoder>)e endEncoding];
++ bool bgReuse=false;
++ id<MTLTexture> bgTex=nil;
++ if(spesBgCacheOn() && !over && commands->spesBgSkip && source==commands->spesBgT4) {
++  std::lock_guard<std::mutex> lock(gWall.lock);
++  if(gBgCache.valid && gBgCache.pair0 && gBgCache.w==w && gBgCache.h==h){bgReuse=true;bgTex=gBgCache.pair0;gBgCache.smallHits++;}
+  }
+- NmbRenderPassDescriptor pass=_pass;pass.colors[0].load=MTLLoadActionLoad;
+- NmbEncoder *again=nmb_render_encoder_new(commands.handle,&pass);
+- if(!again){[commands refuse:[@"begin after the colour table: " stringByAppendingString:lastError()]];return true;}
+- self.handle=again;
+- SpesState st=_now;st.pipeline=plain;st.texture[3]=(NBTexture *)pair[0];st.vertex[1].buffer=(NBBuffer *)spesCopied(then.data(),then.size());st.vertex[1].offset=0;
++ if(!bgReuse) {
++  nmb_render_color_unused(self.handle,1);
++  NmbEncoder *ended=self.handle;self.handle=nullptr;
++  if(![self check:nmb_encoder_end(ended) what:"end before the colour table"])return true;
++  MTLRenderPassDescriptor *small=[MTLRenderPassDescriptor renderPassDescriptor];
++  for(unsigned i=0;i<2;i++){small.colorAttachments[i].texture=pair[i];small.colorAttachments[i].loadAction=MTLLoadActionClear;small.colorAttachments[i].storeAction=i?MTLStoreActionDontCare:MTLStoreActionStore;}
++  const bool savedBgSkip=commands->spesBgSkip;
++  id __unsafe_unretained savedCand=commands->spesBgCand;
++  commands->spesBgSkip=false;commands->spesBgCand=nil;
++  NBRenderEncoder *e=(NBRenderEncoder *)[(id<MTLCommandBuffer>)commands renderCommandEncoderWithDescriptor:small];
++  commands->spesBgSkip=savedBgSkip;commands->spesBgCand=savedCand;
++  if(e) {
++   SpesState st=_now;st.pipeline=cube;st.vertex[1].buffer=(NBBuffer *)spesCopied(first.data(),first.size());st.vertex[1].offset=0;
++   st.viewport.originX=st.viewport.originY=0;st.viewport.width=w;st.viewport.height=h;st.scissor=MTLScissorRect{0,0,w,h};
++   if(spesDrawsFile())e->spesPipe="SMALL colour table";
++   [e spesApply:st];[e spesIssue:SpesDraw{MTLPrimitiveTypeTriangle,0,6,nil,MTLIndexTypeUInt16,0,0}];[(id<MTLRenderCommandEncoder>)e endEncoding];
++  }
++  NmbRenderPassDescriptor pass=_pass;pass.colors[0].load=MTLLoadActionLoad;
++  NmbEncoder *again=nmb_render_encoder_new(commands.handle,&pass);
++  if(!again){[commands refuse:[@"begin after the colour table: " stringByAppendingString:lastError()]];return true;}
++  self.handle=again;
++  bgTex=pair[0];
++  if(spesBgCacheOn() && !over && !commands->spesBgSkip && commands->spesBgCand && source==commands->spesBgT4) {
++   std::lock_guard<std::mutex> lock(gWall.lock);
++   gBgCache.valid=true;gBgCache.hash=commands->spesBgCandHash;gBgCache.count=commands->spesBgCandCount;gBgCache.pair0=pair[0];gBgCache.w=w;gBgCache.h=h;gBgCache.streak=0;
++  } else if(spesBgCacheOn() && commands->spesBgSkip) {
++   static unsigned nab=0;if(nab++<6)NBLOG(@"native-metal: bg small abort over=%d src=%p t4=%p w=%lux%lu gw=%lux%lu valid=%d",over,(__bridge void *)source,(__bridge void *)commands->spesBgT4,(unsigned long)w,(unsigned long)h,(unsigned long)gBgCache.w,(unsigned long)gBgCache.h,(int)gBgCache.valid);
++   std::lock_guard<std::mutex> lock(gWall.lock);gBgCache.aborts++;
++   gBgCache.valid=false;gBgCache.cool=over?20:5;
++  } else if(spesBgCacheOn() && over) {
++   std::lock_guard<std::mutex> lock(gWall.lock);gBgCache.valid=false;gBgCache.cool=20;
++  }
++ }
++ if(spesBgCacheOn()){commands->spesBgSkip=false;commands->spesBgDone=true;}
++ SpesState st=_now;st.pipeline=plain;st.texture[3]=(NBTexture *)bgTex;st.vertex[1].buffer=(NBBuffer *)spesCopied(then.data(),then.size());st.vertex[1].offset=0;
+  const std::string pipe=spesPipe;if(spesDrawsFile())spesPipe="SMALL picture over the screen, "+pipe;
+  [self spesApply:st];[self spesIssue:SpesDraw{MTLPrimitiveTypeTriangle,0,6,nil,MTLIndexTypeUInt16,0,0}];[self spesApply:_now];
+  spesPipe=pipe;if(_wall){[self spesWallLearn];}
+@@ -1289,7 +1400,7 @@
+  _wallHolding=!_wallGoal.empty();
+  static uint64_t passes=0;
+  if(++passes%1500==0)NBLOG(@"native-metal: wallpaper kept: used %llu, broken off %llu, made %llu, state %d; small colour tables %llu, not %llu; fills held %llu hidden %llu loadskip %llu",(unsigned long long)gWall.used,(unsigned long long)gWall.broken,(unsigned long long)gWall.made,gWall.state,(unsigned long long)gSpesSmall.load(),(unsigned long long)gSpesSmallNot.load(),(unsigned long long)gSpesHeld.load(),(unsigned long long)gSpesHidden.load(),(unsigned long long)gSpesLoadSkip.load());
+- if(passes%1500==0)NBLOG(@"native-metal: spes diag: nobox %llu noinst %llu bardrop %llu lazyskip %llu c1skip %llu c1u %llu c1o %llu c1e %llu c1ns %llu a2z %llu h0 %llu",(unsigned long long)gSpesNoBox.load(),(unsigned long long)gSpesNoInst.load(),(unsigned long long)gSpesBarDrop.load(),(unsigned long long)gSpesLazySkip.load(),(unsigned long long)gSpesC1Skip.load(),(unsigned long long)gSpesC1Unused.load(),(unsigned long long)gSpesC1Other.load(),(unsigned long long)gSpesC1Esc.load(),(unsigned long long)gSpesC1NoSc.load(),(unsigned long long)gSpesA2Zero.load(),(unsigned long long)gSpesHoldZero.load());
++ if(passes%1500==0)NBLOG(@"native-metal: spes diag: nobox %llu noinst %llu bardrop %llu lazyskip %llu c1skip %llu c1u %llu c1o %llu c1e %llu c1ns %llu a2z %llu h0 %llu bg %llu/%llu/%llu/%llu",(unsigned long long)gSpesNoBox.load(),(unsigned long long)gSpesNoInst.load(),(unsigned long long)gSpesBarDrop.load(),(unsigned long long)gSpesLazySkip.load(),(unsigned long long)gSpesC1Skip.load(),(unsigned long long)gSpesC1Unused.load(),(unsigned long long)gSpesC1Other.load(),(unsigned long long)gSpesC1Esc.load(),(unsigned long long)gSpesC1NoSc.load(),(unsigned long long)gSpesA2Zero.load(),(unsigned long long)gSpesHoldZero.load(),(unsigned long long)gBgCache.hits,(unsigned long long)gBgCache.misses,(unsigned long long)gBgCache.smallHits,(unsigned long long)gBgCache.aborts);
+ }
+ - (void)spesNoteSecond:(NBRenderPipeline *)p scissor:(MTLScissorRect)sc scissorSet:(BOOL)scSet {
+  if(!p || !p.spesSecond)return;
+@@ -1312,6 +1423,23 @@
+  }
+ }
+ - (void)endEncoding {
++ if(_spesBgHold) {
++  const uint64_t h=[self spesBgHashDraws:_bgHeld];
++  bool hit=false;
++  {
++   std::lock_guard<std::mutex> lock(gWall.lock);
++   if(gBgCache.valid && gBgCache.hash==h && gBgCache.streak<300 && _bgHeld.size()>=10){hit=true;gBgCache.streak++;gBgCache.hits++;}
++   else{gBgCache.misses++;gBgCache.streak=0;}
++  }
++  if(hit) {
++   _spesBgHold=false;_spesLazy=false;_bgHeld.clear();
++   NBCommandBuffer *cb=self.commandBuffer;cb->spesBgSkip=true;cb->spesBgSrc=_spesC0Tex;
++   return;
++  }
++  const size_t heldCount=_bgHeld.size();
++  [self spesBgFlush];
++  if(heldCount>=10){NBCommandBuffer *cb=self.commandBuffer;cb->spesBgCand=_spesC0Tex;cb->spesBgCandHash=h;cb->spesBgCandCount=heldCount;}
++ }
+  if(_spesDrop || _spesLazy)return;
+  [self spesWallBreak];[self spesWallLearn];[self spesFlush];
+  if(!_second && self.handle && spesWallOn()){nmb_render_color_unused(self.handle,1);if(_again)gSpesC1Unused++;}
+@@ -1550,6 +1678,7 @@
+ // The runtime takes cull mode, winding and fill mode together; this encoder keeps Metal's defaults until each is set.
+ - (void)raster {
+  if(_spesDrop)return;
++ if(_spesBgHold){_rasterSent=true;return;}
+  if(_spesLazy && ![self spesMaterialize])return;
+  [self spesFlush];
+  _odd=true;_rasterSent=true;
+@@ -1597,6 +1726,11 @@
+ }
+ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
+  if(_spesDrop)return;
++ if(_spesBgHold) {
++  if(b==0 && i==1 && _bgHeld.size()<64){_bgHeld.push_back(SpesWallDraw{SpesDraw{t,s,n,nil,MTLIndexTypeUInt16,0,0},_now});return;}
++  [self spesBgFlush];
++ }
++ if([self spesBgTrackBlur:SpesDraw{t,s,n,nil,MTLIndexTypeUInt16,0,0}])return;
+  if(spesFastBar() && _again && _now.texture[3] && spesIsBarTex(_now.texture[3].width,_now.texture[3].height)){gSpesLazySkip++;return;}
+  if(_spesLazy && ![self spesMaterialize])return;
+  gDraws++;self.commandBuffer->encodedWork.draws++;
+@@ -1619,6 +1753,11 @@
+ - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
+                 instanceCount:(NSUInteger)i baseVertex:(NSInteger)v baseInstance:(NSUInteger)bi {
+  if(_spesDrop)return;
++ if(_spesBgHold) {
++  if(bi==0 && i==1 && _bgHeld.size()<64 && [(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer.resourceOwners addObject:b];_bgHeld.push_back(SpesWallDraw{SpesDraw{t,0,n,(NBBuffer *)b,k,o,v},_now});return;}
++  [self spesBgFlush];
++ }
++ if([self spesBgTrackBlur:SpesDraw{t,0,n,[(id)b isKindOfClass:[NBBuffer class]]?(NBBuffer *)b:nil,k,o,v}])return;
+  if(spesFastBar() && _again && _now.texture[3] && spesIsBarTex(_now.texture[3].width,_now.texture[3].height)){gSpesLazySkip++;return;}
+  if(_spesLazy && ![self spesMaterialize])return;
+  gDraws++;self.commandBuffer->encodedWork.draws++;
+@@ -1917,10 +2056,23 @@
+   spes->spesDraws+="\n";
+  }
+  spes->_pass=pass;
++ spes->_spesC0Tex=c0;
+  spes->_spesW=c0?c0.width:0;spes->_spesH=c0?c0.height:0;
+  spes->_spesLoad0=c0?(int)d.colorAttachments[0].loadAction:-1;spes->_spesStore0=c0?(int)d.colorAttachments[0].storeAction:-1;
+  if(deferPostBar){spes->_spesLazy=true;spes->_again=true;spes.commandBuffer=self;return (id<MTLRenderCommandEncoder>)spes;}
+- if(spesWallOn() && c0 && d.colorAttachments[1].texture && c0.width==1125 && c0.height==2436 && c0.pixelFormat==MTLPixelFormatBGRA8Unorm && [(NBTexture *)c0 surface])[spes spesWallOpen];
++ if(spesBgCacheOn() && c0 && d.colorAttachments[1].texture && c0.width==1125 && c0.height==2436 && c0.pixelFormat==MTLPixelFormatBGRA8Unorm && [(NBTexture *)c0 surface] && !spesBgDone && !spesBgSkip && !spesBgCand) {
++  bool hold=true;
++  {std::lock_guard<std::mutex> lock(gWall.lock);if(gBgCache.cool>0){gBgCache.cool--;hold=false;}}
++  if(hold){spes->_spesBgHold=true;spes->_spesLazy=true;spes->_again=true;spes.commandBuffer=self;return (id<MTLRenderCommandEncoder>)spes;}
++ }
++ if(spesWallOn() && c0 && d.colorAttachments[1].texture && c0.width==1125 && c0.height==2436 && c0.pixelFormat==MTLPixelFormatBGRA8Unorm && [(NBTexture *)c0 surface]) {
++  [spes spesWallOpen];
++ }
++ if(spesBgCacheOn() && c0 && d.colorAttachments[1].texture && c0.pixelFormat==MTLPixelFormatBGRA8Unorm && ![(NBTexture *)c0 surface] && (spesBgSkip || spesBgCand) &&
++    ((c0.width==284 && c0.height==611)||(c0.width==76 && c0.height==158)||(c0.width==288 && c0.height==615))) {
++  spes->_again=true;
++  if(spesBgSkip){spes->_spesLazy=true;spes.commandBuffer=self;return (id<MTLRenderCommandEncoder>)spes;}
++ }
+  return [self encoder:spes handle:self.committed?nullptr:nmb_render_encoder_new(_handle,&pass) what:@"renderCommandEncoder"];
+ }
+ - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
+@@ -1997,6 +2149,7 @@
+ }
+ - (void)commit {
+  if(self.committed){NBLOG(@"native-metal: commit twice");return;}
++ if(spesBgCacheOn() && spesBgSkip){static unsigned nab=0;if(nab++<6)NBLOG(@"native-metal: bg commit abort t1=%d t2=%d t3=%d t4=%d",spesBgT1!=nil,spesBgT2!=nil,spesBgT3!=nil,spesBgT4!=nil);std::lock_guard<std::mutex> lock(gWall.lock);gBgCache.valid=false;gBgCache.cool=15;gBgCache.aborts++;spesBgSkip=false;}
+  self.committed=YES;
+  self.committedUs=nowUs();
+  {
+@@ -2773,15 +2926,15 @@
+ }
+ static NSUInteger countArgAnswer(id,SEL cmd,NSUInteger arg) {return (NSUInteger)askAnswer(cmd,arg);}
+ static BOOL flagArgAnswer(id,SEL cmd,NSUInteger arg) {return askAnswer(cmd,arg)!=0;}
+-// NegroniMetal: answers for the queries the runtime has none of its own for on the Adreno 730 (Turnip). Each is what the A730 has or a NO
+-// that claims nothing: gpuCoreCount = 4 SP cores (Mesa freedreno_devices.py FD730: num_ccu 4 = num_sp_cores); maxComputeThreadgroupMemory
+-// = the runtime's maxThreadgroupMemoryLength (Turnip's maxComputeSharedMemorySize, 32 KiB); maxVertexAmplificationCount = 2 where the runtime
++// NegroniMetal: answers for the queries the runtime has none of its own for on the Adreno 610 (Turnip). Each is what the A730 has or a NO
++// that claims nothing: gpuCoreCount = 4 SP cores (Mesa freedreno_devices.py FD610: num_ccu 1 = num_sp_cores); maxComputeThreadgroupMemory
++// = the runtime's maxThreadgroupMemoryLength (Turnip's maxComputeSharedMemorySize, 16 KiB); maxVertexAmplificationCount = 2 where the runtime
+ // supports an amplification count of 2, else 1; isLargeMRTSupported, supportsComputeCompressedTextureWrite and supportsConditionalLoadStore
+ // are Apple-GPU features (no Vulkan form): NO.
+ static bool fallbackAnswer(const char *name,uint64_t *value) {
+- if(!strcmp(name,"gpuCoreCount")){*value=4;return true;}
++ if(!strcmp(name,"gpuCoreCount")){*value=1;return true;}
+  if(!strcmp(name,"maxComputeThreadgroupMemory")){
+-  if(!nmb_device_answer(gDevice,"maxThreadgroupMemoryLength",0,value) || !*value)*value=32768;
++  if(!nmb_device_answer(gDevice,"maxThreadgroupMemoryLength",0,value) || !*value)*value=16384;
+   return true;
+  }
+  if(!strcmp(name,"maxVertexAmplificationCount")){
+@@ -2800,7 +2953,7 @@
+   case NMB_ANSWER_COUNT: case NMB_ANSWER_FLAG:
+    if(!nmb_device_answer(gDevice,name,0,&value)){
+     if(!fallbackAnswer(name,&value)){NBLOG(@"native-metal: no device answer: %@",lastError());continue;}
+-    NBLOG(@"native-metal: %s = %llu (NegroniMetal A730 answer)",name,(unsigned long long)value);
++    NBLOG(@"native-metal: %s = %llu (NegroniMetal A610 answer)",name,(unsigned long long)value);
+    }
+    // Extended-range 10-bit (XR10) framebuffers are withheld: this display chain presents 8-bit BGRX scanout only. The render server picks its
+    // wide-gamut 64-bit (and Apple-compressed) framebuffer when a device offers them, and the display driver could not show it (int-089: the
