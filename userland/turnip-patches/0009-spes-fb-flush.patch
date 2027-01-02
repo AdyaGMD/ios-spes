@@ -1,0 +1,47 @@
+spes: TU_SPES_FB_FLUSH={1,2} to avoid per-triangle FLUSH_PER_OVERLAP_AND_OVERWRITE stalls
+
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -3386,6 +3386,18 @@
+ 
+    if (sysmem_prim_mode == FLUSH_PER_OVERLAP_AND_OVERWRITE)
+       *sysmem_single_prim_mode = true;
++
++   /* spes: TU_SPES_FB_FLUSH=1 emits a single CCU/UCHE flush per fb_read draw in
++    * tu6_draw_common instead of hardware FLUSH_PER_OVERLAP_AND_OVERWRITE across
++    * every overlapping triangle. TU_SPES_FB_FLUSH=2 uses FLUSH_PER_OVERLAP.
++    */
++   static int spes_fb_flush = -1;
++   if (spes_fb_flush < 0)
++      spes_fb_flush = getenv("TU_SPES_FB_FLUSH") ? atoi(getenv("TU_SPES_FB_FLUSH")) : 0;
++   if (*sysmem_single_prim_mode && spes_fb_flush == 1)
++      sysmem_prim_mode = NO_FLUSH;
++   else if (*sysmem_single_prim_mode && spes_fb_flush == 2)
++      sysmem_prim_mode = FLUSH_PER_OVERLAP;
+ 
+    tu_cs_emit_regs(cs, A6XX_GRAS_SC_CNTL(.ccusinglecachelinesize = 2,
+                                          .single_prim_mode = sysmem_prim_mode));
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -5814,6 +5814,19 @@
+       dynamic_draw_state_dirty = tu_emit_draw_state<CHIP>(cmd);
+    }
+ 
++   /* spes: TU_SPES_FB_FLUSH=1: flush color/UCHE once before each fb_read draw
++    * so NO_FLUSH runs triangles in parallel without reading stale pixels.
++    */
++   static int spes_fb_flush = -1;
++   if (spes_fb_flush < 0)
++      spes_fb_flush = getenv("TU_SPES_FB_FLUSH") ? atoi(getenv("TU_SPES_FB_FLUSH")) : 0;
++   if (spes_fb_flush == 1 && cmd->state.pipeline_sysmem_single_prim_mode) {
++      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_CLEAN_COLOR);
++      tu_emit_event_write<CHIP>(cmd, cs, FD_CCU_INVALIDATE_COLOR);
++      tu_emit_event_write<CHIP>(cmd, cs, FD_CACHE_INVALIDATE);
++      tu_cs_emit_wfi(cs);
++   }
++
+    /* Primitive restart value works in non-indexed draws, we have to disable
+     * prim restart for such draws since we may read stale restart index.
+     */
