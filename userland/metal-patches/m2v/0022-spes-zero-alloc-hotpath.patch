@@ -35,7 +35,7 @@ spes: zero-alloc inline keys for final_pass/framebuffer cache and skip empty BTr
              if dead {
                  // SAFETY: caller drops ImageObjects only after all pending CBs using its views finished.
                  unsafe { release::object(raw, fb) };
-@@ -793,6 +796,71 @@
+@@ -793,6 +796,69 @@
      }
      let anchor = shape.anchor(device.compile_device().profile());
      let dont_care = DontCare::of(device);
@@ -80,10 +80,8 @@ spes: zero-alloc inline keys for final_pass/framebuffer cache and skip empty BTr
 +        };
 +        let kept = &device.shared().compatible_passes;
 +        if let Some(&raw) = lock(kept).final_passes.get(&key) {
-+            crate::render::spes_rp_hit();
 +            return Ok(RenderPassObject::kept(device, raw));
 +        }
-+        crate::render::spes_rp_miss();
 +        let pass = create(
 +            device,
 +            &key.shape,
@@ -107,7 +105,7 @@ spes: zero-alloc inline keys for final_pass/framebuffer cache and skip empty BTr
      let colors: Vec<Ops> = layout
          .colors
          .iter()
-@@ -800,52 +868,8 @@
+@@ -800,50 +868,8 @@
          .filter_map(|(index, color)| Some((index, color.as_ref()?)))
          .map(|(index, color)| color_ops(color, anchor == Some(index as u32), at, dont_care))
          .collect();
@@ -134,10 +132,8 @@ spes: zero-alloc inline keys for final_pass/framebuffer cache and skip empty BTr
 -    };
 -    let kept = &device.shared().compatible_passes;
 -    if let Some(&raw) = lock(kept).final_passes.get(&key) {
--        crate::render::spes_rp_hit();
 -        return Ok(RenderPassObject::kept(device, raw));
 -    }
--    crate::render::spes_rp_miss();
 -    let pass = create(
 -        device,
 -        &key.shape,
@@ -191,7 +187,7 @@ spes: zero-alloc inline keys for final_pass/framebuffer cache and skip empty BTr
              let last = index + 1 == count && !resolve_after;
              let pairs: Vec<_> = instance
                  .reformats
-@@ -6849,7 +6853,11 @@
+@@ -6849,6 +6853,10 @@
          let objects = Arc::clone(variant.objects());
          // Set 0 per draw; set 1 the device's (written below, once nothing refuses).
          let mut writes = bound.writes;
@@ -201,7 +197,6 @@ spes: zero-alloc inline keys for final_pass/framebuffer cache and skip empty BTr
 +        } else {
 +            Vec::new()
 +        };
-         let _sp_d0 = std::time::Instant::now();
          let set = objects.set_zero(&mut self.core.command_buffer().state().descriptors)?;
          // SAFETY: the set was just allocated and no command uses it yet; every buffer, view
 @@ -7740,11 +7748,14 @@

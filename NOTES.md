@@ -234,6 +234,17 @@ Observed (2027-01-01 speed runs `b93`–`b111`, logs in `research/loop/` and pee
   - **`PROF rp7`** fast frames hit **`age = 4,194 us` (`commit = 362 us`)** and **`age = 4,430 us` (`commit = 299 us`)**.
   - **SMOKING GUN BUG FOUND IN `0200`/`0202`/`0203`**: `sweet_fb_other_submit()` was called **BEFORE `IOLockUnlock(gGPULock)`**, so `spesphase_ms`'s `IOSleep()` held `gGPULock` and caused **`commit=6,005 / 7,952 / 10,707 us` stalls** in `backboardd` (vs max `607 us` in `b140`)!
   - Next: **`kernel 0204`** (`xnu/patches/0204-spes-phase-sleep-outside-lock.patch`) moves `sweet_fb_other_submit()` completely outside both `gGPULock` and `fSubmitLock`.
+- **`b141b-k0203-phase0`** (`all80-phase0.img` = `kernel 0203`, `spesphase_ms=0`, `b140` root, bar ON):
+  - Steady mean **`195.4 f/5 s` (`1v = 132.2`)** over 14 windows (`+14.4` vs `b140` `181.0` — pure `RedwoodGPU::submit()` scratch-buffer + cached-walk gain!), peak **`238 f/5 s` (`47.6 fps`, `202` `1v`, `GPU = 3,669 us`)**. `PROF rp7` `[1..6]` draws down to `103–145 us/dr`.
+- **`b142-k0204-phase10`** (`all81-phase10.img` = `kernel 0204`, `spesphase_ms=10`, `b140` root, bar ON, `shots-all81-b142-k0204-phase10.png` crisp & bar visible):
+  - **`commit()` stall fixed (`18×` lower max)**: `333–588 us` (vs `6,005–10,707 us` in `b141`!). Steady mean `194.1 f/5 s` (`1v = 131.0`), peak `216`.
+  - **`SWEET TR:` Block 1**: **`33/33` consecutive locked `60.0 fps` flips** (`GD s` locked at `v + 2.0 ms`, `BB n→s = 2.2 ms`, `flip = 0.0–0.1 ms`!).
+- **`b143-k0204-phase12`** (`all81-phase12.img` = `kernel 0204`, `spesphase_ms=12`, `b140` root, bar ON, `shots-all81-b143-k0204-phase12.png` crisp & bar visible):
+  - `GD s` shifted precisely `+2.2 ms` to `v + 4.2 ms` (`p50=4.2–4.5 ms`); **zero windows under `180`**, steady mean **`203.2 f/5 s` (`1v = 140.8`)**, peak `224` (`174` `1v`, `GPU = 3,700 us`).
+- **`b144-clean-phase12`** (**CLEAN ZERO-PROFILER BUILD**; `all81-phase12.img` = `kernel 0204`, `spesphase_ms=12`, temp profilers `fe/0021`, `m2v/0018`, `m2v/0020` **removed**, clean keeper stack `m2v/0019, 0021, 0022, 0023` + `fe/0022, 0023`, `SPES_NO_REPLAY=1`, `SPES_FAST_CLEAR=1`, `SPES_METAL_WORK=1`, bar ON, `shots-all81-b144-clean-phase12.png` razor sharp & bar visible):
+  - **NEW ALL-TIME POST-BAR-RESTORE PEAK: `257 f/5 s` (`51.3 fps`, `231` `1v` = `89.9%`!! `8` `2v`, `18` `3v`, `0` `4v`, `polls busy = 815`)** and `250 f/5 s` (`218` `1v`, `0` `4v`)!
+  - **Steady mean: `206.0 f/5 s` (`1v = 148.5`)** over 13 windows (`+36.1` vs `b129` `169.9`; peak `+80 f/5 s` vs `b129` `177`!).
+  - `work timeline`: `queue_submissions+221`, `command_buffers_submitted+663` (`3.0 ×`, vs `15×` before `m2v/0021`), `0` replay logs!
 - **Next**:
   1. Build **`kernel 0202`** (`xnu/patches/0202-spes-game-submit-phase.patch`): `spesphase_ms` (default `0`; aligns steady 60 Hz non-`backboardd` submits to `v + spesphase_ms` so every boot hits `b125`'s `GD_s = 10 ms` sweet spot!) + widen `0201` snap ceiling `16.667 → 20 ms` (catches `v_dt > 16.67 ms` jitter like `b122`'s `f246@249.2`).
   2. Test `all79` (`kernel 0202`, `spessnap_ms=12`, `spesphase_ms=10`) with `b126` (`frontend/0020`, `3.76 ms` GPU -> `~9 ms` headroom!) to verify deterministic `300/300` (`60.0 fps`) GD across boots.

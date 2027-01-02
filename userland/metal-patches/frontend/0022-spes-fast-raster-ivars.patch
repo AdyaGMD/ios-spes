@@ -2,10 +2,9 @@ spes: replace objc_setAssociatedObject/getAssociatedObject in NBRenderEncoder ra
 
 --- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
 +++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
-@@ -976,6 +976,7 @@
+@@ -976,5 +976,6 @@
   MTLScissorRect _spesC1Clip;
   uint64_t _spesW,_spesH;int _spesLoad0,_spesStore0;
-  uint64_t _spesEncStartUs,_spesNewUs,_spesDrawUs,_spesGapUs;uint32_t _spesEncDraws;
 + uint64_t _cull,_winding,_fill;bool _rasterSent;
   int _wall;                                   // 0: no, 1: the pass's first draws are looked at
   bool _wallHolding;
