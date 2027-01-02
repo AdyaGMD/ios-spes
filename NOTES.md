@@ -372,6 +372,15 @@ Observed (2027-01-01 speed runs `b93`–`b111`, logs in `research/loop/` and pee
   - `shots-b195-insta-nosnap.png` crisp across all 16 panels (also confirmed `b194` panels 11–13 were live feed content, not a `pfuse` bug).
   - `K < 16.67 ms = 302/316 (95.6%)`, med `7.80 ms`, `pfuse 888/2111/0`, `mem=0.00 MB`, **but** `pace` regressed to `126.5 f/5 s (25.2 fps)`, `1v=27.3%`, `2v=34.6%`, `3v=24.2%`, `4v=9.5%`, `E age` jumped `14.25 → 19.54 ms (p90 61.51 ms)`, `flush` `388 KB / 193 us` med. Keep `spessnap_ms=14` (`all84-vs-phase0.img` / `all84-phase0.img`).
   - Next: `b196-insta-prof` (`SPES_PROF_CB=1`) splits `backboardd`'s `~14.25 ms` `age` into `enc` / `end` / `draw` / `set` / `com` / `gap` to pinpoint the exact CPU bottleneck.
+- **`b196-insta-prof`** (`userland/metal-patches/frontend/0028-spes-prof-cb.patch`, `SPES_PROF_CB=1`, `all84-vs-phase0.img`, `NegroniMetal` SHA256 `1076988977292f10`):
+  - Observed (`research/loop/spes-ios-graphics-all84-vs-phase0-b196-insta-prof-20270102-092838.txt`, `shots-b196-insta-prof.png`, `peek-b196/metal.log`):
+    - **Live Instagram scroll (13 steady windows)**: **`187.0 f/5 s` (`37.3 fps` avg, peak `210 f/5 s = 42.0 fps`)**, **`1v=54.9%`**, `2v=37.2%`, `3v=6.0%`, `4v=0.9%`, `more=0.9%`, `GPU worked 4.82–8.52 ms` (max `10.47 ms`). `K (t>=134 s)`: `147/159 (92.5%) < 16.67 ms`, med **`7.55 ms`**. `pfuse 1438/1561/0`, `skipped draws=0 refused pipelines=0`. All 16 panels crisp.
+    - **CPU bottleneck pinpointed by `prof100`**:
+      - `rp=5.1 dr=148.2 st=894`: `age=18.16 | enc=0.46 end=1.21` **`draw=7.64`** `set=0.26 com=0.43 gap=8.60 ms` (`51.5 us/draw`!)
+      - `rp=7.0 dr=168.9 st=843`: `age=19.74 | enc=0.47 end=1.52` **`draw=9.30`** `set=0.34 com=0.55 gap=8.12 ms` (`55.1 us/draw`!)
+      - `rp=4.2 dr=149.6 st=967`: `age=18.05 | enc=0.34 end=0.94` **`draw=7.69`** `set=0.30 com=0.51 gap=8.79 ms` (`51.4 us/draw`!)
+      - `rp=3.1 dr=101.9 st=798`: `age=13.81 | enc=0.32 end=0.70` **`draw=5.10`** `set=0.24 com=0.36 gap=7.46 ms` (`50.0 us/draw`!)
+    - **`nmb_render_draw*()` alone takes `50–55 us/draw` (`5.1–9.3 ms/frame`, ~50% of `age`!)**, while `set` is only `0.26–0.34 ms`, `enc` `0.32–0.64 ms`, `com` `0.36–0.64 ms`, and `end` `0.70–1.83 ms`. Next: `b197-insta-drawprof` splits `render.rs::draw_resident` into sub-phases to eliminate the `50+ us/draw` overhead!
 - **Next**:
   1. Build **`kernel 0202`** (`xnu/patches/0202-spes-game-submit-phase.patch`): `spesphase_ms` (default `0`; aligns steady 60 Hz non-`backboardd` submits to `v + spesphase_ms` so every boot hits `b125`'s `GD_s = 10 ms` sweet spot!) + widen `0201` snap ceiling `16.667 → 20 ms` (catches `v_dt > 16.67 ms` jitter like `b122`'s `f246@249.2`).
   2. Test `all79` (`kernel 0202`, `spessnap_ms=12`, `spesphase_ms=10`) with `b126` (`frontend/0020`, `3.76 ms` GPU -> `~9 ms` headroom!) to verify deterministic `300/300` (`60.0 fps`) GD across boots.

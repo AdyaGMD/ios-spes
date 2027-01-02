@@ -1,0 +1,153 @@
+spes: SPES_PROF_CB=1 logs per-100-commit backboardd CPU breakdown (enc/end/draw/set/com/gap).
+
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -46,6 +46,10 @@
+ // Where the time goes on the CPU side of the bridge: pipeline, library and function creation (count, total and slowest, in microseconds), and the
+ // last commits with what each held and how long the GPU took (commit to completion).
+ static uint64_t nowUs() {return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000;}
++static bool spesProfCb() {
++ static const bool on=[]{const char *v=getenv("SPES_PROF_CB");return v && *v=='1' && !strcmp(getprogname(),"backboardd");}();
++ return on;
++}
+ struct Timed {std::atomic<uint64_t> count{0},total{0},slowest{0};
+  void add(uint64_t began){const uint64_t took=nowUs()-began;count++;total+=took;uint64_t seen=slowest.load();while(took>seen && !slowest.compare_exchange_weak(seen,took)){}}};
+ static Timed gTimePipeline,gTimeLibrary,gTimeFunction,gTimeEncodeToCommit;
+@@ -638,6 +642,7 @@
+  id spesDeferEnc;
+  id __unsafe_unretained spesDeferC0,spesDeferC1;
+  uint64_t spesDeferSamples;
++ uint64_t profEncUs,profEndUs,profDrawUs,profSetUs,profComUs,profEncN,profDrawN,profSetN;
+ }
+ @property(nonatomic) NmbCommandBuffer *handle;
+ @property(nonatomic,strong) NBQueue *queue;
+@@ -795,7 +800,9 @@
+  }
+  NmbEncoder *handle=_handle;_handle=nullptr;
+  if(!handle){[_commandBuffer refuse:@"endEncoding twice"];return;}
++ const uint64_t pb=spesProfCb()?nowUs():0;
+  [self check:nmb_encoder_end(handle) what:"endEncoding"];
++ if(pb && _commandBuffer)_commandBuffer->profEndUs+=nowUs()-pb;
+ }
+ - (void)insertDebugSignpost:(NSString *)s {(void)s;}
+ - (void)pushDebugGroup:(NSString *)s {(void)s;}
+@@ -804,7 +811,9 @@
+ - (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
+  if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}
+  if(buffer)[_commandBuffer.resourceOwners addObject:buffer];
++ const uint64_t pb=spesProfCb()?nowUs():0;
+  [self check:nmb_encoder_set_buffer(_handle,stage,buffer?[(NBBuffer *)buffer handle]:nullptr,offset,(uint32_t)index) what:"setBuffer"];
++ if(pb && _commandBuffer){_commandBuffer->profSetUs+=nowUs()-pb;_commandBuffer->profSetN++;}
+ }
+ - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
+  if(texture && ![(id)texture isKindOfClass:[NBTexture class]]){[_commandBuffer refuse:@"foreign texture"];return;}
+@@ -819,14 +828,20 @@
+   if(nt.descriptor.format>=500 && nt.descriptor.format<=545)nmb_texture_note_surface_seed(nt.handle,IOSurfaceGetSeed(nt.surface));
+  }
+  if(texture && (texture.usage&MTLTextureUsageShaderWrite))[_commandBuffer wroteTexture:texture];   // NegroniMetal: may be written
++ const uint64_t pb=spesProfCb()?nowUs():0;
+  [self check:nmb_encoder_set_texture(_handle,stage,texture?[(NBTexture *)texture handle]:nullptr,(uint32_t)index) what:"setTexture"];
++ if(pb && _commandBuffer){_commandBuffer->profSetUs+=nowUs()-pb;_commandBuffer->profSetN++;}
+ }
+ - (void)sampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index stage:(uint32_t)stage {
+  if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
++ const uint64_t pb=spesProfCb()?nowUs():0;
+  [self check:nmb_encoder_set_sampler(_handle,stage,sampler?[(NBSampler *)sampler handle]:nullptr,(uint32_t)index) what:"setSamplerState"];
++ if(pb && _commandBuffer){_commandBuffer->profSetUs+=nowUs()-pb;_commandBuffer->profSetN++;}
+ }
+ - (void)bytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index stage:(uint32_t)stage {
++ const uint64_t pb=spesProfCb()?nowUs():0;
+  [self check:nmb_encoder_set_bytes(_handle,stage,bytes,length,(uint32_t)index) what:"setBytes"];
++ if(pb && _commandBuffer){_commandBuffer->profSetUs+=nowUs()-pb;_commandBuffer->profSetN++;}
+ }
+ - (void)fence:(id<MTLFence>)fence stages:(uint64_t)stages update:(bool)update {
+  if(![(id)fence isKindOfClass:[NBFence class]]){[_commandBuffer refuse:@"foreign fence"];return;}
+@@ -850,7 +865,9 @@
+ - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n {for(NSUInteger i=0;i<n;i++)[self own:h[i]];}
+ - (void)useHeaps:(const id<MTLHeap> __unsafe_unretained [])h count:(NSUInteger)n stages:(MTLRenderStages)s {(void)s;[self useHeaps:h count:n];}
+ - (void)offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
++ const uint64_t pb=spesProfCb()?nowUs():0;
+  [self check:nmb_encoder_set_buffer_offset(_handle,stage,offset,(uint32_t)index) what:"setBufferOffset"];
++ if(pb && _commandBuffer){_commandBuffer->profSetUs+=nowUs()-pb;_commandBuffer->profSetN++;}
+ }
+ @end
+ 
+@@ -1047,7 +1064,9 @@
+   uint64_t seen=gBiggestPass.load();while(pixels>seen && !gBiggestPass.compare_exchange_weak(seen,pixels)){}
+   if(pixels>=2000000)gFullScreenPasses++;
+  }
++ const uint64_t pbEnc=spesProfCb()?nowUs():0;
+  NmbEncoder *h=nmb_render_encoder_new(cb.handle,&_pass);
++ if(pbEnc){cb->profEncUs+=nowUs()-pbEnc;cb->profEncN++;}
+  if(!h){[cb refuse:[@"renderCommandEncoder: " stringByAppendingString:lastError()]];return false;}
+  self.handle=h;
+  if(_rasterSent)nmb_render_set_raster(self.handle,_cull,_winding,_fill);
+@@ -1799,7 +1818,7 @@
+  [self check:nmb_render_set_visibility_mode(self.handle,mode,offset) what:"setVisibilityResultMode"];
+ }
+ - (void)setFragmentTexture:(id<MTLTexture>)t atTextureIndex:(NSUInteger)ti samplerState:(id<MTLSamplerState>)s atSamplerIndex:(NSUInteger)si {
+- if(_spesFused && t && t==_spesC0Tex){const uint64_t k=++gPBarFuseReadC0;if(k<=4)NBLOG(@"native-metal: pfuse WARNING read c0 while fused (%llu) slot=%lu",(unsigned long)k,(unsigned long)ti);}
++ if(_spesFused && t && t==_spesC0Tex){const uint64_t k=++gPBarFuseReadC0;if(k<=4)NBLOG(@"native-metal: pfuse WARNING read c0 while fused (%llu) slot=%lu",(unsigned long long)k,(unsigned long)ti);}
+  [self texture:t index:ti stage:2];[self sampler:s index:si stage:2];
+ }
+ // Tile shaders and imageblock tile memory (Apple GPU families 4 and up) are not offered: supportsTileShaders answers no, and a call that
+@@ -1843,7 +1862,9 @@
+  [self spesNoteSecond:_pipeline scissor:_scissor scissorSet:_scissorSet];
+  [self spesMatrix];[self spesDraw:(unsigned)n];
+  _spesDrew=true;
++ const uint64_t pbDr=spesProfCb()?nowUs():0;
+  if(!nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b))noteSkipped([@"drawPrimitives: " stringByAppendingString:lastError()],true);
++ if(pbDr){self.commandBuffer->profDrawUs+=nowUs()-pbDr;self.commandBuffer->profDrawN++;}
+ }
+ - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i {
+  [self drawPrimitives:t vertexStart:s vertexCount:n instanceCount:i baseInstance:0];
+@@ -1874,8 +1895,10 @@
+  [self spesNoteSecond:_pipeline scissor:_scissor scissorSet:_scissorSet];
+  [self spesMatrix];[self spesDraw:(unsigned)n];
+  _spesDrew=true;
++ const uint64_t pbDr=spesProfCb()?nowUs():0;
+  if(!nmb_render_draw_indexed(self.handle,t,(uint32_t)n,k,[(NBBuffer *)b handle],o,(uint32_t)i,(int32_t)v,(uint32_t)bi))
+   noteSkipped([@"drawIndexedPrimitives: " stringByAppendingString:lastError()],true);
++ if(pbDr){self.commandBuffer->profDrawUs+=nowUs()-pbDr;self.commandBuffer->profDrawN++;}
+ }
+ - (void)drawIndexedPrimitives:(MTLPrimitiveType)t indexCount:(NSUInteger)n indexType:(MTLIndexType)k indexBuffer:(id<MTLBuffer>)b indexBufferOffset:(NSUInteger)o
+                 instanceCount:(NSUInteger)i {
+@@ -2211,7 +2234,10 @@
+   spes->_again=true;
+   if(spesBgSkip){spes->_spesLazy=true;spes.commandBuffer=self;return (id<MTLRenderCommandEncoder>)spes;}
+  }
+- return [self encoder:spes handle:self.committed?nullptr:nmb_render_encoder_new(_handle,&pass) what:@"renderCommandEncoder"];
++ const uint64_t pbEnc=spesProfCb()?nowUs():0;
++ NmbEncoder *newh=self.committed?nullptr:nmb_render_encoder_new(_handle,&pass);
++ if(pbEnc && newh){profEncUs+=nowUs()-pbEnc;profEncN++;}
++ return [self encoder:spes handle:newh what:@"renderCommandEncoder"];
+ }
+ - (void)addScheduledHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_scheduledHandlers addObject:[block copy]];}}
+ - (void)addCompletedHandler:(MTLCommandBufferHandler)block {if(block)@synchronized(self){[_completedHandlers addObject:[block copy]];}}
+@@ -2306,8 +2332,26 @@
+   flushSurfaces(_surfaces);
+   // Completion owns this reference; the runtime orders the non-owning scheduled callback before it.
+   void *context=(__bridge_retained void *)self;
++  const uint64_t pbCom=spesProfCb()?nowUs():0;
+   if(nmb_command_buffer_on_completed(_handle,completed,context) &&
+      nmb_command_buffer_on_scheduled(_handle,scheduled,context) && nmb_command_buffer_commit(_handle)) {
++   if(pbCom) {
++    profComUs+=nowUs()-pbCom;
++    static std::mutex pLock;
++    static uint64_t sN=0,sAge=0,sEnc=0,sEnd=0,sDraw=0,sSet=0,sCom=0,sEncN=0,sDrawN=0,sSetN=0;
++    std::lock_guard<std::mutex> lk(pLock);
++    const uint64_t age=self.committedUs-createdUs;
++    sN++;sAge+=age;sEnc+=profEncUs;sEnd+=profEndUs;sDraw+=profDrawUs;sSet+=profSetUs;sCom+=profComUs;
++    sEncN+=profEncN;sDrawN+=profDrawN;sSetN+=profSetN;
++    if(sN>=100) {
++     const uint64_t n=sN;
++     const int64_t gap=(int64_t)sAge-(int64_t)(sEnc+sEnd+sDraw+sSet);
++     NBLOG(@"native-metal: prof100 n=%llu age=%.2f enc=%.2f end=%.2f draw=%.2f set=%.2f com=%.2f gap=%.2f ms | rp=%.1f dr=%.1f st=%.0f",
++      (unsigned long long)n,sAge/1000.0/n,sEnc/1000.0/n,sEnd/1000.0/n,sDraw/1000.0/n,sSet/1000.0/n,sCom/1000.0/n,gap/1000.0/n,
++      (double)sEncN/n,(double)sDrawN/n,(double)sSetN/n);
++     sN=0;sAge=0;sEnc=0;sEnd=0;sDraw=0;sSet=0;sCom=0;sEncN=0;sDrawN=0;sSetN=0;
++    }
++   }
+    static int syncCommit = -1;
+    if(syncCommit < 0) {
+     const char *env = getenv("NEGRONIMETAL_SYNC");
