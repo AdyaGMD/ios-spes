@@ -282,6 +282,18 @@ Observed (2027-01-01 speed runs `b93`–`b111`, logs in `research/loop/` and pee
     - Steady windows: **`222 / 225 / 225 / 220 / 223 / 222 / 224 f/5 s` (`44.6 fps` avg, `45.0 fps` peak — `+85%` vs `b149`'s `121–138`!!)**, `1v` **`146–155` (`6×` vs `b149`!)**, `3v` **`1–5` (`10×` fewer!)**, `4v` **`0–1` (`15×` fewer!)**.
     - `RedwoodGPU`: **`229–231 sub/5 s`**, **`GPU worked 15.37–15.52 ms`** (now below `16.67 ms` avg!), cache flush **`57–63 us/sub`** (`2×` faster vs `b163`!), `pool 277 MB`.
     - `rp5 13.00 ms`, `rp15 13.92 ms`, `rp11 17.66 ms`, `rp17 19.43 ms`, `rp6 20.40 ms` (`-1.54 ms`), `rp12 20.80 ms` (max dropped `45.3 → 21.6 ms`).
+- **`b169-home-passgpu`–`b171-home-check-env`** (`all84-phase0.img`, `TU_SPES_FB_FLUSH=2`, bar ON, full `1125×2436`, Wi-Fi auto-join at `t=47.1 s`):
+  - `b169` (temp `SPES_PASS_GPU` probe, later reverted cleanly): **`217–229 f/5 s` (`45.8 fps` peak, `161` `1v`, `0–6` `3v`, `57–59 us/sub`)**; captured `pass-gpu.txt` (`1125×2436` + `284×611` alone = `12.4–12.6 ms`; App Library with `56×97`/`58×99`/`256×55`/`51×25`/`53×27` = `19.6–20.5 ms`).
+  - `b170` (clean `NegroniMetal` `87793bd0...`, `Turnip` `ddddf6f8...`, **`telemetry` + `SPES_METAL_WORK=1` both removed**): **unexpected regression to `117–153 f/5 s` (`9–51` `1v`, `30–47` `3v`, `6–14` `4v`, `135–212 us/sub` flush — same `~43.2 MB/5 s` divided by half the submissions)** even though `shots-all84-b170.png` is pixel-identical and `SWEET TR:` `e->g` GPU time is unchanged (`12.40 ms` vs `12.60 ms`!).
+  - **`b171` (1-variable restore of `telemetry` + `SPES_METAL_WORK=1` on exact `b170` binaries, current root)**: **immediately rebounded to new record `222–231 f/5 s` (`45.3 fps` avg, `46.2 fps` peak!!, `151–164` `1v`, `0–4` `3v`, `0–1` `4v`, `56–65 us/sub`)**; crisp `shots-all84-b171.png`.
+  - `SWEET TR:` phase comparison across `b168`/`b169`/`b170`/`b171` (p50 ms):
+    - `f_dt`: `17.00` / `16.70` / **`32.60`** / `16.90`
+    - `n->e` (CPU encode): `0.60` / `0.60` / `0.80` / `0.60`
+    - `e->g` (GPU): `12.50` / `12.40` / `12.40` / `12.60`
+    - `g->n+1` (bubble): `5.00` / `4.90` / **`14.90`** / `4.30`
+    - `f->n+1` (after flip): `6.90` / `6.40` / **`13.10`** / `6.20` (count `23` / `19` / **`42`** / `15`)
+    - Double-buffering broke in `b170` (`+10.0 ms` bubble between `g` and next `n`); isolating `SPES_METAL_WORK=1` alone (`b172`) next.
+  - `b164` `home-draws.txt` check of App Library `ENC 7826..7832`: `ENC 7826` draws `37` Home Screen draws (`2.20 Mpx`) solely to feed `downsample_4` (`284×611`) → `downsample_8` (`76×158`) → `narrow_blur_19` (`288×615` → `284×611`) → opaque full-screen `SMALL` (`2.74 Mpx`) in `ENC 7832`, followed by 5 App Library glass cards (`BvcmA2Xhf` `0.18 Mpx` inner + `48v` `TcimBvcmA2Xhf_Isup` `0.22 Mpx` outer frame, `c0:f`).
 - **Next**:
   1. Build **`kernel 0202`** (`xnu/patches/0202-spes-game-submit-phase.patch`): `spesphase_ms` (default `0`; aligns steady 60 Hz non-`backboardd` submits to `v + spesphase_ms` so every boot hits `b125`'s `GD_s = 10 ms` sweet spot!) + widen `0201` snap ceiling `16.667 → 20 ms` (catches `v_dt > 16.67 ms` jitter like `b122`'s `f246@249.2`).
   2. Test `all79` (`kernel 0202`, `spessnap_ms=12`, `spesphase_ms=10`) with `b126` (`frontend/0020`, `3.76 ms` GPU -> `~9 ms` headroom!) to verify deterministic `300/300` (`60.0 fps`) GD across boots.
