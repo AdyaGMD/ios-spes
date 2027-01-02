@@ -43,6 +43,22 @@ Observed (2027-01-01 speed runs `b93`–`b111`, logs in `research/loop/` and pee
 - **`b104-home-no-round`** (experimental `skip-half-round` returning `Ok(x)` in `narrow.rs`; **reverted**):
   - Crisp screenshot; `rb=18.5–19.7 M`, `alu=81.1–86.0 M`, `4.61–4.70 ops/sp-cycle`, `123–135 f/5 s` (no gain; `ir3` already folds intermediate conversions in `b102`).
 - **`b105-home-unsafe`** (`NEGRONIMETAL_POLICY=unsafe`; `spesauto` swipe opened App Switcher on tiles 5–8):
+
+## hakios-metal port notes (2027-01-02, `b205`–`b239`)
+- **`b207-hmprobe3`**: standalone on-phone probe **27/29 PASS, 0 hangs, `FAULTS 0`** (`1125×2436 BGRA8` sysmem `4260 µs`, GMEM `12773 µs`).
+- **`b208`–`b238`**: opt-in `NegroniMetal-hakios` (`userland/hakios-metal-bridge/`) opens `RedwoodGPU` in `25–64 ms` (vs `m2v` `4.9 s`), compiles/caches `14/14` QuartzCore pipelines, runs both `776×24` `gen_mips` passes. `lib #2..#4` (`2281624 B`, `166 fns`, `horizontal_half_luma`) is `HDRProcessing`, not `MetalContext` teardown.
+- **Bisect result (`b210`–`b239`)**:
+  - `15/15` ALIVE (`flush_seq = 14–15`): `b210..b215`, `b218`, `b222`, `b228..b231`, `b236-no-metal` (NegroniGL `51 fps`), `b237-check-m2v` (`m2v` rollback healthy, 8/8 shots captured in `shots-b237-check-m2v.png`), `b238-clean-hakios`.
+  - `17/17` DEAD (`flush_seq = 1`, `91–103 KB`): `b216..b217`, `b219..b221`, `b223..b227`, `b232..b235b`, `b239-ubwc-fixes`.
+- **Key findings from local analysis**:
+  - `SWEETLOG` `flush_seq = 1` proved `t≈4.4s` is only **flush #1** (not the freeze time); `b227`/`b235`/`b235b` woke from `sleep(5)` at `t≈6.85s`, returned `4096` to `QuartzCore+0x204730`, and froze before flush #2.
+  - `QuartzCore+0x204700..0x204780` (iOS 16.7 `dyld_shared_cache`): `0x20471c` stores `min(maxFragmentTextures, maxFragmentSamplers)` at `self+0xa18`; `0x204728` stores `maxTextureWidth2D #0` at `self+0xa28`; `0x204734` + `0x20475c..0x20476c` stores `min(maxTextureWidth2D #1, 8192)` at `self+0xa20`. Readers `0x86f58`/`0x88bf4`/`0xc2d04`/`0xe2e44` are plain `w/h <= self+0xa20` dimension gates.
+  - Free RAM drop (`2340 → 2005 MB` in `2.6 s`) is normal boot daemon startup (identical in `ALIVE` `b228`/`b231` and `DEAD` `b227`/`b232`/`b234`).
+  - `HakiosMetalCA.m` + `hm_caps.h` match our flags except `supports32BitFloatFiltering` (`0` vs `1`) and `supportsFamily:` (`Apple1/2/Common1` vs `Apple1/2/3/Common1/2`).
+- **Local fixes applied in `b239` (kept in tree)**:
+  - `Texture::overUbwcBuffer` (`texture.hpp`/`texture.cpp`) using Mesa `fdl6_layout` with **offset `0` = UBWC flags** (`fdl_ubwc_offset`) and pixels at `fdl_surface_offset` (`spes` Turnip `0005` / `0008` layout; `kStaticState` preserves kernel `NC_MODE_CNTL` `HBB=14`). Routed `tagRow == 5056` (`1125×2436`) and `10432` (`2436×1125`) in `nmb_texture_new_on_buffer`.
+  - Atomic refcount on `NmbCommandBuffer` (fixes UAF in `addCompletedHandler`), `origOffset` saved in `EncSlotBuf` (fixes `nmb_encoder_set_buffer_offset`), full `m2v` A610 `kAnswers` parity.
+- **Next step**: `NegroniMetal-hakios` (`8.0M`) is rebuilt with `fsync()`ed `/private/var/db/negronimetal/hmtrace.log` (`b240-hmtrace`) ready to capture the exact post-`lib_rel` freezing call (`userptr`/`overBuf`/`clear`/`draw`/`cb->commit()`). Phone reboots paused pending user go-ahead.
   - App Switcher (`rp1 dr8 kpx2676`): **`208–209 f/5 s` (`41.8 fps`, `118` `1v`, `91` `2v`, `0` `3v`)**, `rb=26.8 M (24.0 ms/frame)`, `alu=37.2 M`, `ops/sp=1.40`.
 - **`b106-gd-unsafe`** (`NEGRONIMETAL_POLICY=unsafe` + `m2v/0013` on GD; **not kept**):
   - `fills held` stayed at `359` (`29` loadskip) instead of `5,632` (`2,658` loadskip) — full-screen `PBGRAXm_A2Xhf` ran unhidden, raising `sp-stall-rb` **`92.1 → 951.3 M` (10.3×)**, `3d-px` **`2,049 → 3,130 M`**, `GPU worked` **`5.3 → 6.5 ms`**, `s_bb → g` **`4.0 → 6.6 ms`**, dropping `pace` **`249 → 197–229 f/5 s`**. Directly confirmed the `~2.6 ms/frame` win of `frontend/0012` + `m2v/0012`!
