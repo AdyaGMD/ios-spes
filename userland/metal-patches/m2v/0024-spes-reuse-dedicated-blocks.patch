@@ -1,0 +1,228 @@
+spes: cache up to 3 empty oversized dedicated VkDeviceMemory blocks per exact size (128 MB cap)
+
+In b152 (Instagram, 1125x2436 UBWC), backboardd allocated and freed 11.36 MB (11,362,304 B)
+dedicated VkDeviceMemory blocks 30-73 times per 5 s (340-829 MB / 5 s). b154 memdiag.log showed
+a flat 4-block cap was 100% crowded out by smaller 5-9 MB transient targets (empty_c=4, keep=false).
+Cache up to 3 empty cacheable dedicated blocks per exact size, capped at 128 MB total empty per
+pool (never host imports or Fit::Apart).
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -312,7 +312,9 @@
+ #[derive(Debug)]
+ struct PoolBlock<T> {
+     ranges: RangeAllocator,
++    size: u64,
+     dedicated: bool,
++    cacheable: bool,
+     payload: T,
+ }
+ 
+@@ -345,6 +347,30 @@
+     /// Add a block of `size` bytes holding `payload`, and place `used` bytes at its start when
+     /// given: the block's index.
+     pub(super) fn add(&mut self, size: u64, dedicated: bool, payload: T, used: u64) -> usize {
++        self.add_inner(size, dedicated, false, payload, used)
++    }
++
++    /// Add a block of `size` bytes holding `payload`, optionally retained in the pool when empty
++    /// even if dedicated (`fit == Fit::Pooled && dedicated`).
++    pub(super) fn add_cacheable(
++        &mut self,
++        size: u64,
++        dedicated: bool,
++        cacheable: bool,
++        payload: T,
++        used: u64,
++    ) -> usize {
++        self.add_inner(size, dedicated, cacheable, payload, used)
++    }
++
++    fn add_inner(
++        &mut self,
++        size: u64,
++        dedicated: bool,
++        cacheable: bool,
++        payload: T,
++        used: u64,
++    ) -> usize {
+         let mut ranges = RangeAllocator::new(0, size);
+         if used > 0 {
+             let at = ranges.allocate(used, 1);
+@@ -352,7 +378,9 @@
+         }
+         let block = Some(PoolBlock {
+             ranges,
++            size,
+             dedicated,
++            cacheable,
+             payload,
+         });
+         match self.blocks.iter().position(Option::is_none) {
+@@ -365,6 +393,34 @@
+                 self.blocks.len() - 1
+             }
+         }
++    }
++
++    /// Reuse an empty cacheable dedicated block of at least `size` bytes (preferring exact size,
++    /// capped at 2x `size`), placing `size` bytes aligned to `align`.
++    pub(super) fn take_empty_dedicated(&mut self, size: u64, align: u64) -> Option<(usize, u64)> {
++        let limit = size.saturating_mul(2);
++        let best = self
++            .blocks
++            .iter()
++            .enumerate()
++            .filter_map(|(index, slot)| {
++                let block = slot.as_ref()?;
++                if block.dedicated
++                    && block.cacheable
++                    && block.ranges.is_empty()
++                    && block.size >= size
++                    && block.size <= limit
++                {
++                    Some((block.size - size, index))
++                } else {
++                    None
++                }
++            })
++            .min()
++            .map(|(_, index)| index)?;
++        let block = self.blocks[best].as_mut()?;
++        let offset = block.ranges.allocate(size, align)?;
++        Some((best, offset))
+     }
+ 
+     /// Whether a pooled block has room for `size` bytes at the largest alignment asked of the
+@@ -396,13 +452,38 @@
+         if !block.ranges.is_empty() {
+             return None;
+         }
+-        let keep = !block.dedicated
+-            && !self.blocks.iter().enumerate().any(|(other, block)| {
++        let (is_dedicated, is_cacheable, block_size) = (block.dedicated, block.cacheable, block.size);
++        let keep_pooled = !is_dedicated
++            && !self.blocks.iter().enumerate().any(|(other, b)| {
+                 other != index
+-                    && block
+-                        .as_ref()
+-                        .is_some_and(|block| !block.dedicated && block.ranges.is_empty())
++                    && b.as_ref()
++                        .is_some_and(|b| !b.dedicated && b.ranges.is_empty())
+             });
++        // spes: keep up to 3 empty cacheable dedicated blocks per exact size (capped at 128 MB
++        // total empty per pool) so smaller transient targets (5-9 MB) never crowd out 11.36 MB
++        // 1125x2436 UBWC screen targets (b154 memdiag).
++        let mut same_size = 0usize;
++        let mut empty_bytes = 0u64;
++        if is_dedicated && is_cacheable {
++            for (other, slot) in self.blocks.iter().enumerate() {
++                if other == index {
++                    continue;
++                }
++                if let Some(b) = slot.as_ref() {
++                    if b.dedicated && b.cacheable && b.ranges.is_empty() {
++                        empty_bytes = empty_bytes.saturating_add(b.size);
++                        if b.size == block_size {
++                            same_size += 1;
++                        }
++                    }
++                }
++            }
++        }
++        let keep_dedicated = is_dedicated
++            && is_cacheable
++            && same_size < 3
++            && empty_bytes.saturating_add(block_size) <= (128u64 << 20);
++        let keep = keep_pooled || keep_dedicated;
+         if keep {
+             return None;
+         }
+@@ -842,6 +923,36 @@
+             offset,
+             size,
+             addressed,
++        )))
++    }
++
++    /// Reuse an empty cacheable dedicated block matching `size`/`align` if one is kept.
++    fn place_dedicated_cached(
++        &mut self,
++        device: &ash::Device,
++        (holds, type_index): (Holds, u32),
++        size: u64,
++        align: u64,
++        addressed: Option<&Counters>,
++    ) -> Result<Option<Placement>, Error> {
++        let Some((block, offset)) = self
++            .pool(holds, type_index)
++            .take_empty_dedicated(size, align)
++        else {
++            return Ok(None);
++        };
++        if let Some(counts) = addressed {
++            if let Err(error) = self.address_block(device, type_index, block, counts) {
++                self.release_range(device, (holds, type_index), block, offset, size);
++                return Err(error);
++            }
++        }
++        Ok(Some(self.placement(
++            (holds, type_index),
++            block,
++            offset,
++            size,
++            addressed.is_some(),
+         )))
+     }
+ 
+@@ -853,11 +964,12 @@
+         block: Block,
+         size: u64,
+         dedicated: bool,
++        cacheable: bool,
+         used: u64,
+     ) -> usize {
+         self.allocated += size;
+         self.pool(holds, type_index)
+-            .add(size, dedicated, block, used)
++            .add_cacheable(size, dedicated, cacheable, block, used)
+     }
+ 
+     /// What making a block takes, copied out so that the block is made with the memory's lock
+@@ -1419,10 +1531,17 @@
+     let dedicated = fit == Fit::Apart || size > maker.block_bytes / 2;
+     let block_size = if dedicated { size } else { maker.block_bytes };
+     let mut failure = Error::OutOfMemory(MemoryKind::Device);
++    let cacheable = fit == Fit::Pooled && dedicated;
+     for type_index in candidates {
+         let pool = (holds, type_index);
+         if fit == Fit::Pooled {
+-            if let Some(placement) =
++            if dedicated {
++                if let Some(placement) =
++                    lock(memory).place_dedicated_cached(device, pool, size, align, addressed)?
++                {
++                    return Ok(placement);
++                }
++            } else if let Some(placement) =
+                 lock(memory).place_pooled(device, pool, size, align, addressed)?
+             {
+                 return Ok(placement);
+@@ -1431,7 +1550,7 @@
+         match maker.make(device, type_index, block_size, addressed) {
+             Ok(block) => {
+                 let mut memory = lock(memory);
+-                let index = memory.add_block(pool, block, block_size, dedicated, size);
++                let index = memory.add_block(pool, block, block_size, dedicated, cacheable, size);
+                 return Ok(memory.placement(pool, index, 0, size, addressed.is_some()));
+             }
+             Err(error @ Error::OutOfMemory(_)) => failure = error,
+@@ -1475,6 +1594,6 @@
+             unsafe { block.release(device) };
+             continue;
+         }
+-        memory.add_block(pool, block, maker.block_bytes, false, 0);
++        memory.add_block(pool, block, maker.block_bytes, false, false, 0);
+     }
+ }
