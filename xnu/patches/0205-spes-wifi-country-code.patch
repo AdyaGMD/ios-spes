@@ -1,0 +1,62 @@
+spes: implement APPLE80211_IOC_COUNTRY_CODE (51) get/set and stop SCAN_RESULT/CURRENT_NETWORK from exhausting ioctl log cap
+
+In b145/b146 wifimanager.log, wifid repeatedly hit:
+  Error copying locale -3903 / Error setting locale -3903 / WiFiManagerSetLocale failed
+because redwood_apple80211 returned EOPNOTSUPP for ioctl 51 (COUNTRY_CODE).
+
+diff --git a/bsd/dev/redwood_apple80211.c b/bsd/dev/redwood_apple80211.c
+--- a/bsd/dev/redwood_apple80211.c
++++ b/bsd/dev/redwood_apple80211.c
+@@ -208,6 +208,7 @@
+ static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
+ static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
+ static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
++static char country_code[4] = "00";             /* last COUNTRY_CODE (51) set by wifid, NUL-terminated */
+ 
+ /* ---- channels ---------------------------------------------------------------------------------------- */
+ 
+@@ -305,6 +306,13 @@
+ 	case 15:                                /* the mode: a station (APPLE80211_M_STA) */
+ 		request->req_val = 1;
+ 		return 0;
++	case 51: {                              /* COUNTRY_CODE: 3 bytes (2-char ISO code + NUL) */
++		char cc[4];
++		lck_mtx_lock(&apple80211_lock);
++		memcpy(cc, country_code, sizeof(cc));
++		lck_mtx_unlock(&apple80211_lock);
++		return give(request, cc, 3);
++	}
+ 	case 27:
+ 	case 254: {                             /* the channels the radio may tune to */
+ 		struct apple80211_channels *answer;
+@@ -550,5 +557,20 @@
+ 	case 22:                                /* leave the network */
+ 		return redwood_sta_ask_leave();
++	case 51: {                              /* COUNTRY_CODE */
++		char cc[4] = { 0 };
++		int error;
++		uint32_t n = request->req_len < 3 ? request->req_len : 3;
++		if (n < 2 || request->req_data == USER_ADDR_NULL ||
++		    (error = copyin(request->req_data, cc, n)) != 0) {
++			return n < 2 ? EINVAL : error;
++		}
++		cc[2] = '\0';
++		lck_mtx_lock(&apple80211_lock);
++		memcpy(country_code, cc, sizeof(country_code));
++		lck_mtx_unlock(&apple80211_lock);
++		snprintf(said, said_size, " (country: %c%c)", cc[0], cc[1]);
++		return 0;
++	}
+ 	case 19: {                              /* the radio's power */
+ 		struct {
+ 			uint32_t version, radios, state[4];
+@@ -688,7 +710,8 @@
+ 	error = is_set ? set(request, what, sizeof(what)) : get(request);
+ 	note(request, is_set, error);
+ 	/* (a request that is repeated for ever is said a few hundred times) */
+-	if (said < 800) {
++	bool noisy = request->req_type == 11 || request->req_type == 103;
++	if ((!noisy || said < 200) && said < 1600) {
+ 		said++;
+ 		printf("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,
+ 		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered\n" : error ==
