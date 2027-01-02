@@ -1,0 +1,319 @@
+spes: zero-alloc push field writes in bind/graphics.rs instantiate() and bind/instantiate.rs put_slot_field().
+
+--- a/crates/metal2vulkan/src/bind/instantiate.rs
++++ b/crates/metal2vulkan/src/bind/instantiate.rs
+@@ -679,6 +679,80 @@
+             Some(base.to_le_bytes().to_vec())
+         }
+         _ => None,
++    }
++}
++
++/// spes: zero-alloc variant of `slot_field` writing directly into `push`/`table`.
++pub(crate) fn put_slot_field(
++    field: PushField,
++    residuals: &[(SlotRef, u32)],
++    resources: &crate::bind::plan::ResourceTemplate,
++    state: &BindState,
++    push: &mut [u8],
++    push_start: u32,
++    table: &mut [u8],
++    loc: PushLoc,
++) -> Result<bool, BindError> {
++    match field {
++        PushField::InstanceCount(slot) => {
++            let count = state
++                .stages
++                .get(&slot.stage)
++                .and_then(|t| t.acceleration_structures.get(&slot.index))
++                .map_or(0, |s| s.instance_count);
++            put(push, push_start, table, loc, &count.to_le_bytes())?;
++            Ok(true)
++        }
++        PushField::TextureLevels(slot) => {
++            let Some((_, levels)) = resources.texture_levels.iter().find(|(s, _)| *s == slot) else {
++                return Ok(false);
++            };
++            put(push, push_start, table, loc, &levels.to_le_bytes())?;
++            Ok(true)
++        }
++        PushField::Specialized(key) => {
++            let Some((_, value)) = resources.specialized.iter().find(|(k, _)| *k == key) else {
++                return Ok(false);
++            };
++            put(push, push_start, table, loc, &value.to_le_bytes())?;
++            Ok(true)
++        }
++        PushField::TextureHalfChannels(slot) => {
++            let Some((_, half)) = resources.texture_half_channels.iter().find(|(s, _)| *s == slot) else {
++                return Ok(false);
++            };
++            put(push, push_start, table, loc, &half.to_le_bytes())?;
++            Ok(true)
++        }
++        PushField::TextureIntegerChannels(slot) => {
++            let Some((_, word)) = resources.texture_integer_channels.iter().find(|(s, _)| *s == slot) else {
++                return Ok(false);
++            };
++            put(push, push_start, table, loc, &word.to_le_bytes())?;
++            Ok(true)
++        }
++        PushField::SlotBindOffset(slot) => {
++            let r = residuals.iter().find(|(s, _)| *s == slot).map_or(0, |r| r.1);
++            put(push, push_start, table, loc, &r.to_le_bytes())?;
++            Ok(true)
++        }
++        PushField::SlotGuestBase(slot) => {
++            let base = match state
++                .stages
++                .get(&slot.stage)
++                .and_then(|t| t.buffers.get(&slot.index))
++            {
++                Some(&BoundBuffer::Buffer {
++                    gpu_address,
++                    offset,
++                    ..
++                }) => gpu_address.wrapping_add(offset),
++                _ => 0,
++            };
++            put(push, push_start, table, loc, &base.to_le_bytes())?;
++            Ok(true)
++        }
++        _ => Ok(false),
+     }
+ }
+ 
+--- a/crates/metal2vulkan/src/bind/graphics.rs
++++ b/crates/metal2vulkan/src/bind/graphics.rs
+@@ -233,7 +233,7 @@
+ 
+ use crate::bind::heap::{planner, HeapPlanner};
+ use crate::bind::instantiate::{
+-    bind_buffers, descriptor_range, put, slot_field, BufferExtent, BufferRange, DescriptorBytes,
++    bind_buffers, descriptor_range, put, put_slot_field, BufferExtent, BufferRange, DescriptorBytes,
+     DescriptorRange, IndexBufferRef, IndirectRef, PushConstantWrite, PushHole, RangeError,
+     RootTable,
+ };
+@@ -3326,7 +3326,7 @@
+             }
+         ];
+         for f in &st.fields {
+-            let bytes: Vec<u8> = match f.field {
++            match f.field {
+                 PushField::RootTableAddress
+                 | PushField::ExecutionStatusAddress
+                 | PushField::CaptureAddress
+@@ -3345,138 +3345,111 @@
+                         PushField::CaptureAddress => PushHole::CaptureAddress { stages, offset },
+                         _ => PushHole::CaptureIndexAddress { stages, offset },
+                     });
+-                    continue;
+                 }
+-                PushField::CaptureLayout => match &capture {
+-                    Some(c) => c.layout.iter().flat_map(|w| w.to_le_bytes()).collect(),
+-                    None => return Err(internal("a capture layout without its capture form")),
+-                },
++                PushField::CaptureLayout => {
++                    let c = capture.as_ref().ok_or_else(|| internal("a capture layout without its capture form"))?;
++                    let b: Vec<u8> = c.layout.iter().flat_map(|w| w.to_le_bytes()).collect();
++                    put(&mut push, push_start, &mut table, f.loc, &b)?;
++                }
+                 PushField::ShadowStencilState => {
+-                    let Some(shadow) = &t.shadow_stencil else {
+-                        return Err(internal("a stencil state without its shader-side stencil"));
+-                    };
+-                    shadow_stencil_words(shadow, state)?
++                    let shadow = t.shadow_stencil.as_ref().ok_or_else(|| internal("a stencil state without its shader-side stencil"))?;
++                    let b = shadow_stencil_words(shadow, state)?;
++                    put(&mut push, push_start, &mut table, f.loc, &b)?;
+                 }
+                 PushField::ShaderTestsState => {
+                     if t.shader_tests.is_none() {
+                         return Err(internal("a depth state without its in-shader depth test"));
+                     }
+-                    shader_tests_words(state)
++                    let b = shader_tests_words(state);
++                    put(&mut push, push_start, &mut table, f.loc, &b)?;
+                 }
+                 PushField::ShaderStencilState => {
+                     if t.shader_tests.is_none() {
+                         return Err(internal("a stencil state without its in-shader tests"));
+                     }
+-                    shader_stencil_words(state)
++                    let b = shader_stencil_words(state);
++                    put(&mut push, push_start, &mut table, f.loc, &b)?;
+                 }
+-                PushField::DispatchRegion => match mesh.as_ref().and_then(|m| m.region(st.stage)) {
+-                    Some(region) => region.to_vec(),
+-                    None => return Err(internal("a dispatch region outside a mesh draw")),
+-                },
+-                PushField::ViewportCount => state.viewport_count.to_le_bytes().to_vec(),
+-                PushField::RenderTargetArrayLength => {
+-                    state.render_target_array_length.to_le_bytes().to_vec()
++                PushField::DispatchRegion => {
++                    let region = mesh.as_ref().and_then(|m| m.region(st.stage)).ok_or_else(|| internal("a dispatch region outside a mesh draw"))?;
++                    put(&mut push, push_start, &mut table, f.loc, &region)?;
+                 }
+-                // The identity where the state holds none: a plan states its variant, so
+-                // instantiation under another shape asks for the other one first.
+-                PushField::ViewportCompensation => state
+-                    .viewport_compensation
+-                    .map_or([1.0, 0.0, 1.0, 0.0], |c| c.values)
+-                    .iter()
+-                    .flat_map(|v| v.to_le_bytes())
+-                    .collect(),
+-                PushField::PointGuard => state
+-                    .viewport_compensation
+-                    .map_or([1.0, 1.0], |c| c.guard)
+-                    .iter()
+-                    .flat_map(|v| v.to_le_bytes())
+-                    .collect(),
+-                // No viewport mirrored where the state holds none.
+-                PushField::ViewportMirrors => state
+-                    .viewport_compensation
+-                    .map_or(0, |c| c.mirrors)
+-                    .to_le_bytes()
+-                    .to_vec(),
+-                // No vertex's depth clamped where the state holds none.
+-                PushField::VertexDepthClamp => state
+-                    .viewport_compensation
+-                    .map_or([f32::NEG_INFINITY, f32::INFINITY], |c| c.vertex_clamp)
+-                    .iter()
+-                    .flat_map(|v| v.to_le_bytes())
+-                    .collect(),
+-                // Metal's own `[0, 1]` where the state holds none.
+-                PushField::DepthClampRange => state
+-                    .depth_clamp_range
+-                    .unwrap_or([0.0, 1.0])
+-                    .iter()
+-                    .flat_map(|v| v.to_le_bytes())
+-                    .collect(),
+-                PushField::StorageKeptChannels => t.storage_kept.to_le_bytes().to_vec(),
+-                // The attachment's rule word, as link derived it from the pipeline's attachment.
+-                PushField::ColorWriteRule(color) => {
+-                    match t.color_write_rules.iter().find(|(c, _)| *c == color) {
+-                        Some((_, word)) => word.to_le_bytes().to_vec(),
+-                        None => return Err(internal("a color write rule link gave no word")),
+-                    }
++                PushField::ViewportCount => put(&mut push, push_start, &mut table, f.loc, &state.viewport_count.to_le_bytes())?,
++                PushField::RenderTargetArrayLength => put(&mut push, push_start, &mut table, f.loc, &state.render_target_array_length.to_le_bytes())?,
++                PushField::ViewportCompensation => {
++                    let vals = state.viewport_compensation.map_or([1.0f32, 0.0, 1.0, 0.0], |c| c.values);
++                    let mut b = [0u8; 16];
++                    for (i, v) in vals.iter().enumerate() { b[i*4..i*4+4].copy_from_slice(&v.to_le_bytes()); }
++                    put(&mut push, push_start, &mut table, f.loc, &b)?;
+                 }
+-                // The blend color as an extended-range blend reads it, and one minus it.
++                PushField::PointGuard => {
++                    let vals = state.viewport_compensation.map_or([1.0f32, 1.0], |c| c.guard);
++                    let mut b = [0u8; 8];
++                    b[0..4].copy_from_slice(&vals[0].to_le_bytes());
++                    b[4..8].copy_from_slice(&vals[1].to_le_bytes());
++                    put(&mut push, push_start, &mut table, f.loc, &b)?;
++                }
++                PushField::ViewportMirrors => put(&mut push, push_start, &mut table, f.loc, &state.viewport_compensation.map_or(0u32, |c| c.mirrors).to_le_bytes())?,
++                PushField::VertexDepthClamp => {
++                    let vals = state.viewport_compensation.map_or([f32::NEG_INFINITY, f32::INFINITY], |c| c.vertex_clamp);
++                    let mut b = [0u8; 8];
++                    b[0..4].copy_from_slice(&vals[0].to_le_bytes());
++                    b[4..8].copy_from_slice(&vals[1].to_le_bytes());
++                    put(&mut push, push_start, &mut table, f.loc, &b)?;
++                }
++                PushField::DepthClampRange => {
++                    let vals = state.depth_clamp_range.unwrap_or([0.0f32, 1.0]);
++                    let mut b = [0u8; 8];
++                    b[0..4].copy_from_slice(&vals[0].to_le_bytes());
++                    b[4..8].copy_from_slice(&vals[1].to_le_bytes());
++                    put(&mut push, push_start, &mut table, f.loc, &b)?;
++                }
++                PushField::StorageKeptChannels => put(&mut push, push_start, &mut table, f.loc, &t.storage_kept.to_le_bytes())?,
++                PushField::ColorWriteRule(color) => {
++                    let (_, word) = t.color_write_rules.iter().find(|(c, _)| *c == color)
++                        .ok_or_else(|| internal("a color write rule link gave no word"))?;
++                    put(&mut push, push_start, &mut table, f.loc, &word.to_le_bytes())?;
++                }
+                 PushField::BlendColor => {
+-                    crate::lower::arith::extended_range::blend_color::constant_words(
+-                        state.blend_color,
+-                    )
+-                    .iter()
+-                    .flat_map(|w| w.to_le_bytes())
+-                    .collect()
++                    let ws = crate::lower::arith::extended_range::blend_color::constant_words(state.blend_color);
++                    let mut b = [0u8; 32];
++                    for (i, w) in ws.iter().enumerate() { b[i*4..i*4+4].copy_from_slice(&w.to_le_bytes()); }
++                    put(&mut push, push_start, &mut table, f.loc, &b[..ws.len()*4])?;
+                 }
+-                // The blend color as the encoder set it, which a 16-bit float blend rounds.
+-                PushField::HalfBlendColor => state
+-                    .blend_color
+-                    .iter()
+-                    .flat_map(|c| c.to_bits().to_le_bytes())
+-                    .collect(),
+-                // The first amplification's; `amplifications` writes each before its draw.
++                PushField::HalfBlendColor => {
++                    let mut b = [0u8; 16];
++                    for (i, c) in state.blend_color.iter().enumerate() { b[i*4..i*4+4].copy_from_slice(&c.to_bits().to_le_bytes()); }
++                    put(&mut push, push_start, &mut table, f.loc, &b)?;
++                }
+                 PushField::AmplificationId
+                 | PushField::AmplificationLayerOffset
+                 | PushField::AmplificationViewportOffset => {
+-                    amplification_word(f.field, 0, &t.amplifications)?
+-                        .to_le_bytes()
+-                        .to_vec()
++                    let w = amplification_word(f.field, 0, &t.amplifications)?;
++                    put(&mut push, push_start, &mut table, f.loc, &w.to_le_bytes())?;
+                 }
+                 PushField::BaseVertexInstance => {
+                     reads_base = true;
+-                    let mut b = base[0].to_le_bytes().to_vec();
+-                    b.extend_from_slice(&base[1].to_le_bytes());
+-                    b
++                    let mut b = [0u8; 8];
++                    b[0..4].copy_from_slice(&base[0].to_le_bytes());
++                    b[4..8].copy_from_slice(&base[1].to_le_bytes());
++                    put(&mut push, push_start, &mut table, f.loc, &b)?;
+                 }
+                 PushField::VertexBufferStride(layout) => {
+                     let fixed = t.pulled_strides.iter().find(|(l, _)| *l == layout);
+                     let stride = match (fixed, vertex.and_then(|v| v.buffers.get(&layout))) {
+                         (Some(&(_, s)), _) => s,
+-                        (
+-                            None,
+-                            Some(&BoundBuffer::Buffer {
+-                                attribute_stride, ..
+-                            }),
+-                        ) => attribute_stride.unwrap_or(0),
+-                        (
+-                            None,
+-                            Some(&BoundBuffer::Bytes {
+-                                attribute_stride, ..
+-                            }),
+-                        ) => bytes_stride(attribute_stride, vertex_buffer(layout))?,
+-                        _ => {
+-                            return Err(internal(format!(
+-                                "the bind state's shape differs from the plan's at vertex \
+-                                 buffer {layout}"
+-                            )))
+-                        }
++                        (None, Some(&BoundBuffer::Buffer { attribute_stride, .. })) => attribute_stride.unwrap_or(0),
++                        (None, Some(&BoundBuffer::Bytes { attribute_stride, .. })) => bytes_stride(attribute_stride, vertex_buffer(layout))?,
++                        _ => return Err(internal(format!("the bind state's shape differs from the plan's at vertex buffer {layout}"))),
+                     };
+-                    stride.to_le_bytes().to_vec()
++                    put(&mut push, push_start, &mut table, f.loc, &stride.to_le_bytes())?;
+                 }
+-                field => slot_field(field, &bound.residuals, &t.resources, state)
+-                    .ok_or_else(|| internal(format!("a render push field {field:?}")))?,
+-            };
+-            put(&mut push, push_start, &mut table, f.loc, &bytes)?;
++                field => {
++                    if !put_slot_field(field, &bound.residuals, &t.resources, state, &mut push, push_start, &mut table, f.loc)? {
++                        return Err(internal(format!("a render push field {field:?}")));
++                    }
++                }
++            }
+         }
+         if let (Some(first), Some(resident)) = (st.root_first, resident.as_ref()) {
+             let statics: Vec<_> = bound

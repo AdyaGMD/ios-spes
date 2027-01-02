@@ -1,0 +1,240 @@
+spes: draw CPU fast path (compute sampler_maps once/draw, skip empty own Vec and len<=1 sort/dedup, heap_sets::bind fast path on empty writes/shadows, UnorderedWrites range coalescing).
+
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -1395,6 +1395,12 @@
+     }
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn spes_draw_prof_take(out: *mut u64) {
++    if out.is_null() { return; }
++    for i in 0..9 { unsafe { *out.add(i) = 0; } }
++}
++
+ impl CommandBuffer {
+     /// A secondary command buffer of this command buffer's pool, begun inside a pass compatible
+     /// with `compatible`: the draws of a render pass instance (the module docs).
+@@ -5858,14 +5864,13 @@
+         // instance's subpass has records that instance's draws again first, into one that leaves
+         // them out, where they can (`render/reroute.rs`).
+         if !self.layout.fetch_inputs {
+-            let own: Vec<u32> = pipeline
+-                .base()
+-                .graphics
+-                .storage_attachments
+-                .iter()
+-                .map(|s| s.color_index)
+-                .collect();
+-            self.reroute(&own, &pipeline)?;
++            let sa = &pipeline.base().graphics.storage_attachments;
++            if sa.is_empty() {
++                self.reroute(&[], &pipeline)?;
++            } else {
++                let own: Vec<u32> = sa.iter().map(|s| s.color_index).collect();
++                self.reroute(&own, &pipeline)?;
++            }
+         }
+         // What the draw settles from the encoder's state, as an execution's precompile at commit
+         // settles it (`draw_settings`).
+@@ -5918,10 +5923,12 @@
+         // draw: no draw of the encoder runs inside another past here.
+         let live = Arc::clone(&self.live);
+         let mut live = lock(&live);
++        let sampler_maps = self.sampler_maps(&pipeline, &pass_start)?;
+         let settled = self.settle_draw(
+             &mut live,
+             (&pipeline, &settings),
+             &pass_start,
++            &sampler_maps,
+             (&mut argument_samplers, &mut unlisted),
+             &function_tables,
+         )?;
+@@ -6189,8 +6196,10 @@
+         } else {
+             storage.iter().map(|s| s.color_index).collect()
+         };
+-        fetched.sort_unstable();
+-        fetched.dedup();
++        if fetched.len() > 1 {
++            fetched.sort_unstable();
++            fetched.dedup();
++        }
+         if self.layout.fetch_inputs {
+             self.inputs_read.extend(fetched.iter().copied());
+         }
+@@ -6361,7 +6370,7 @@
+             .with_pass(layout, views)
+             .with_residency(&self.residency)
+             .with_texture_table(texture_table.as_ref())
+-            .with_sampler_maps(self.sampler_maps(&pipeline, &pass_start)?);
++            .with_sampler_maps(sampler_maps);
+         // The listed function tables: set 1's elements, or the snapshot a variant without the
+         // function-table array reads in set 0, which has no heap of its own.
+         tables = tables.with_function_tables(&function_tables);
+@@ -7616,11 +7625,10 @@
+         live: &mut LiveBind,
+         (pipeline, settings): (&DrawingState, &DrawSettings),
+         pass_start: &PassStartTables,
++        sampler_maps: &SamplerMaps,
+         (argument_samplers, unlisted): (&mut Vec<SamplerState>, &mut Option<(u64, u64)>),
+         function_tables: &[VisibleFunctionTable],
+     ) -> Result<Settled, Error> {
+-        // Its runtime samplers' address modes as the textures they sample map them.
+-        let sampler_maps = self.sampler_maps(pipeline, pass_start)?;
+         // The pass's extended-range colors' shadows, which a variant that writes or reads them
+         // reads and writes beside the codes (`render/extended_shadow.rs`); its interlocked
+         // colors are the others.
+@@ -7639,7 +7647,7 @@
+                 live,
+                 pass_start,
+                 (argument_samplers, function_tables),
+-                (interface, &sampler_maps),
++                (interface, sampler_maps),
+             );
+             let state = &mut live.state;
+             reshape.field(
+--- a/crates/metal2vulkan-runtime/src/render/executions.rs
++++ b/crates/metal2vulkan-runtime/src/render/executions.rs
+@@ -1578,10 +1578,13 @@
+         let mut argument_samplers = self.core.device().argument_samplers();
+         let function_tables = state.function_tables();
+         let live = Arc::clone(&self.live);
++        let pass_start = PassStartTables::default();
++        let sampler_maps = self.sampler_maps(state, &pass_start)?;
+         let settled = self.settle_draw(
+             &mut lock(&live),
+             (state, &settings),
+-            &PassStartTables::default(),
++            &pass_start,
++            &sampler_maps,
+             (&mut argument_samplers, &mut None),
+             &function_tables,
+         )?;
+--- a/crates/metal2vulkan-runtime/src/heap_sets.rs
++++ b/crates/metal2vulkan-runtime/src/heap_sets.rs
+@@ -1360,7 +1360,7 @@
+     // A command buffer whose commands list the argument samplers lists them again as it commits
+     // (`sampler_listing.rs`), and is counted from then on; a command a host step records after
+     // the commit lists the states as they stand then, counted at once.
+-    if writes.iter().any(|w| w.ty == vk::DescriptorType::SAMPLER) {
++    if !writes.is_empty() && writes.iter().any(|w| w.ty == vk::DescriptorType::SAMPLER) {
+         heap.lists_samplers = true;
+         if heap.committed && heap.listed.is_none() {
+             heap.listed = Some(Listed::new(&device.shared().sampler_tables));
+@@ -1378,13 +1378,17 @@
+         // shadow through the ID, which the command's copies leave as the last encoder that named
+         // it copied it (Metal's own non-resident read is undefined). One its uses name has its
+         // shadow copied in (`shadow::shadow_uses`, compute's and render's alike).
+-        notes.shadowed = uses.and_then(|uses| {
+-            entry
+-                .shadows
+-                .iter()
+-                .find(|(_, key)| !uses.iter().any(|used| used.key == **key))
+-                .map(|(&id, _)| id)
+-        });
++        notes.shadowed = if entry.shadows.is_empty() {
++            None
++        } else {
++            uses.and_then(|uses| {
++                entry
++                    .shadows
++                    .iter()
++                    .find(|(_, key)| !uses.iter().any(|used| used.key == **key))
++                    .map(|(&id, _)| id)
++            })
++        };
+         // The shared version, or the command buffer's own, made as it first binds the set.
+         let own = heap.versions.iter().find(|v| v.key == set.key).cloned();
+         let version = match (&entry.shared, own) {
+@@ -1392,33 +1396,39 @@
+             (None, Some(own)) => own,
+             (None, None) => entry.own_version(device, &mut notes)?,
+         };
+-        let staged: Vec<HeapWrite> = writes
+-            .into_iter()
+-            .filter(|write| {
+-                write.element != 0
+-                    && !matches!(
+-                        write.ty,
+-                        vk::DescriptorType::SAMPLED_IMAGE | vk::DescriptorType::STORAGE_IMAGE
+-                    )
+-                    && !entry
+-                        .written
+-                        .get(&(write.binding, write.element))
+-                        .is_some_and(|written| same(&written.info, &write.info))
+-            })
+-            .map(|write| HeapWrite {
+-                binding: write.binding,
+-                element: write.element,
+-                ty: write.ty,
+-                info: write.info,
+-                keeper: write.held,
+-            })
+-            .collect();
+-        entry.write(device, staged)?;
++        if !writes.is_empty() {
++            let staged: Vec<HeapWrite> = writes
++                .into_iter()
++                .filter(|write| {
++                    write.element != 0
++                        && !matches!(
++                            write.ty,
++                            vk::DescriptorType::SAMPLED_IMAGE | vk::DescriptorType::STORAGE_IMAGE
++                        )
++                        && !entry
++                            .written
++                            .get(&(write.binding, write.element))
++                            .is_some_and(|written| same(&written.info, &write.info))
++                })
++                .map(|write| HeapWrite {
++                    binding: write.binding,
++                    element: write.element,
++                    ty: write.ty,
++                    info: write.info,
++                    keeper: write.held,
++                })
++                .collect();
++            if !staged.is_empty() {
++                entry.write(device, staged)?;
++            }
++        }
+         version
+     };
+     notes.announce(device);
+     let raw = version.set;
+-    if !heap.versions.iter().any(|v| Arc::ptr_eq(v, &version)) {
++    if !heap.versions.last().is_some_and(|v| Arc::ptr_eq(v, &version))
++        && !heap.versions.iter().any(|v| Arc::ptr_eq(v, &version))
++    {
+         heap.versions.push(version);
+     }
+     Ok(raw)
+--- a/crates/metal2vulkan-runtime/src/tracker.rs
++++ b/crates/metal2vulkan-runtime/src/tracker.rs
+@@ -1203,12 +1203,19 @@
+             .filter(|used| used.tracked && !used.write.is_empty() && !used.range.is_empty())
+         {
+             let ranges = self.writes.entry(used.key).or_default();
+-            ranges.push(Use {
+-                read: Access::NONE,
+-                ..used.clone()
+-            });
+-            if ranges.len() > ENTRIES_PER_KEY {
+-                coalesce_uses(ranges);
++            match ranges.iter_mut().find(|known| known.range == used.range) {
++                Some(known) => {
++                    known.write = known.write.union(used.write);
++                }
++                None => {
++                    ranges.push(Use {
++                        read: Access::NONE,
++                        ..used.clone()
++                    });
++                    if ranges.len() > ENTRIES_PER_KEY {
++                        coalesce_uses(ranges);
++                    }
++                }
+             }
+         }
+     }
