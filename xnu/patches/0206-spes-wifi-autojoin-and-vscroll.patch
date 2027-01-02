@@ -1,0 +1,155 @@
+spes: fix COUNTRY_CODE (51) 8-byte set, answer band support (423) and active channels, log 383/115/365/106 headers, and add spesvs=1 vertical-only scroll mode
+
+- redwood_apple80211.c:
+  - COUNTRY_CODE (51) set: handle 8-byte { uint32_t version; char cc[4]; } as sent by iOS 16 wifid (fall back to raw 2-3 bytes).
+  - Answer gets 423 (band support queried right after COUNTRY_CODE, WiFiMC -3903) with req_val = 3 (2.4 GHz | 5 GHz).
+  - Log first header uint32 words of 383/115/365/106 (never sensitive payload).
+- spes_sta.c:
+  - sta_channels(): mark non-DFS channels active (0) and DFS channels (5260..5700 MHz) passive+radar.
+- spes_autotest.c:
+  - Add boot-arg spesvs=1: skips horizontal flicks and app switcher swipe, runs strictly vertical center drags (x=540) with periodic thumbnails (vs0, vs1, ...).
+
+diff --git a/bsd/dev/redwood_apple80211.c b/bsd/dev/redwood_apple80211.c
+--- a/bsd/dev/redwood_apple80211.c	2027-01-02 01:15:47
++++ b/bsd/dev/redwood_apple80211.c	2027-01-02 01:15:47
+@@ -331,6 +331,27 @@
+ 		memcpy(cc, country_code, sizeof(cc));
+ 		lck_mtx_unlock(&apple80211_lock);
+ 		return give(request, cc, 3);
++	}
++	case 423:                               /* band support queried right after COUNTRY_CODE (WiFiMC) */
++		request->req_val = 3;           /* 2.4 GHz | 5 GHz */
++		return 0;
++	case 106: {                             /* RSSI_BOUNDS: 16 bytes */
++		uint32_t in[4] = { 0 };
++		if (request->req_len >= 16 && request->req_data != USER_ADDR_NULL) {
++			(void)copyin(request->req_data, in, 16);
++		}
++		printf("apple80211: diag get 106 len=%u val=%d w=%#x,%#x,%#x,%#x\n",
++		    request->req_len, request->req_val, in[0], in[1], in[2], in[3]);
++		return EOPNOTSUPP;
++	}
++	case 115: {
++		uint32_t in[4] = { 0 };
++		if (request->req_len >= 16 && request->req_data != USER_ADDR_NULL) {
++			(void)copyin(request->req_data, in, 16);
++		}
++		printf("apple80211: diag get 115 len=%u val=%d w=%#x,%#x,%#x,%#x\n",
++		    request->req_len, request->req_val, in[0], in[1], in[2], in[3]);
++		return EOPNOTSUPP;
+ 	}
+ 	case 27:
+ 	case 254: {                             /* the channels the radio may tune to */
+@@ -584,13 +605,25 @@
+ 	case 22:                                /* leave the network */
+ 		return redwood_sta_ask_leave();
+ 	case 51: {                              /* COUNTRY_CODE */
++		uint8_t buf[8] = { 0 };
+ 		char cc[4] = { 0 };
+ 		int error;
+-		uint32_t n = request->req_len < 3 ? request->req_len : 3;
++		uint32_t n = request->req_len < sizeof(buf) ? request->req_len : (uint32_t)sizeof(buf);
+ 		if (n < 2 || request->req_data == USER_ADDR_NULL ||
+-		    (error = copyin(request->req_data, cc, n)) != 0) {
++		    (error = copyin(request->req_data, buf, n)) != 0) {
+ 			return n < 2 ? EINVAL : error;
+ 		}
++		if (n >= 8 && buf[4] >= 'A' && buf[4] <= 'Z' && buf[5] >= 'A' && buf[5] <= 'Z') {
++			cc[0] = (char)buf[4];
++			cc[1] = (char)buf[5];
++		} else if (buf[0] >= '0' && buf[0] <= 'Z' && buf[1] >= '0' && buf[1] <= 'Z') {
++			cc[0] = (char)buf[0];
++			cc[1] = (char)buf[1];
++		} else {
++			snprintf(said, said_size, " (cc raw %02x%02x%02x%02x %02x%02x%02x%02x)",
++			    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]);
++			return 0;
++		}
+ 		cc[2] = '\0';
+ 		lck_mtx_lock(&apple80211_lock);
+ 		memcpy(country_code, cc, sizeof(country_code));
+@@ -598,6 +631,20 @@
+ 		snprintf(said, said_size, " (country: %c%c)", cc[0], cc[1]);
+ 		return 0;
+ 	}
++	case 383: {
++		uint32_t in[4] = { 0 };
++		static unsigned s383;
++		if (s383 < 4 && request->req_len >= 16 && request->req_data != USER_ADDR_NULL) {
++			s383++;
++			(void)copyin(request->req_data, in, 16);
++			printf("apple80211: diag set 383 len=%u val=%d w=%#x,%#x,%#x,%#x\n",
++			    request->req_len, request->req_val, in[0], in[1], in[2], in[3]);
++		}
++		return EOPNOTSUPP;
++	}
++	case 365:
++		printf("apple80211: diag set 365 len=%u val=%d\n", request->req_len, request->req_val);
++		return EOPNOTSUPP;
+ 	case 19: {                              /* the radio's power */
+ 		struct {
+ 			uint32_t version, radios, state[4];
+diff --git a/bsd/dev/spes_sta.c b/bsd/dev/spes_sta.c
+--- a/bsd/dev/spes_sta.c	2027-01-02 01:15:47
++++ b/bsd/dev/spes_sta.c	2027-01-02 01:15:47
+@@ -144,7 +144,8 @@
+ 	unsigned n = 0;
+ 	for (; n < most && n < sizeof(sta_freqs) / sizeof(sta_freqs[0]); n++) {
+ 		channels[n].frequency = sta_freqs[n];
+-		channels[n].flags = REDWOOD_STA_CHANNEL_PASSIVE;
++		bool dfs = sta_freqs[n] >= 5260 && sta_freqs[n] <= 5700;
++		channels[n].flags = dfs ? (REDWOOD_STA_CHANNEL_PASSIVE | REDWOOD_STA_CHANNEL_RADAR) : 0;
+ 	}
+ 	return n;
+ }
+diff --git a/bsd/dev/spes_autotest.c b/bsd/dev/spes_autotest.c
+--- a/bsd/dev/spes_autotest.c	2027-01-02 01:15:47
++++ b/bsd/dev/spes_autotest.c	2027-01-02 01:15:47
+@@ -66,6 +66,7 @@
+ #define PON_HARD_RESET          0x07u
+ 
+ static uint32_t auto_secs, auto_t0 = 90;
++static uint32_t auto_vs;
+ static int auto_chan;
+ 
+ static void
+@@ -244,6 +245,31 @@
+ 		printf("SPES AUTO: phase idle %u\n", auto_uptime());
+ 		auto_sleep(8000);
+ 		sweet_fb_thumbnail("idle");
++		if (auto_vs) {
++			printf("SPES AUTO: phase vscroll %u\n", auto_uptime());
++			uint32_t drags = 0;
++			sweet_fb_thumbnail("vs0");
++			while (auto_uptime() + 5 < end) {
++				bool down = ((drags / 5) % 2) == 0;
++				if (down) {
++					auto_swipe(540, 1550, 540, 650, 260);
++				} else {
++					auto_swipe(540, 850, 540, 1650, 260);
++				}
++				drags++;
++				auto_sleep(600);
++				if (drags % 6 == 0) {
++					char tag[16];
++					(void)snprintf(tag, sizeof(tag), "vs%u", drags);
++					sweet_fb_thumbnail(tag);
++				}
++			}
++			printf("SPES AUTO: phase end %u, %u drags\n", auto_uptime(), drags);
++			auto_until(end);
++			auto_reset();
++			(void)thread_terminate(current_thread());
++			return;
++		}
+ 		printf("SPES AUTO: phase flick %u\n", auto_uptime());
+ 		uint32_t flicks = 0;
+ 		while (auto_uptime() + 5 < end) {
+@@ -291,6 +317,7 @@
+ 		return;
+ 	}
+ 	(void)PE_parse_boot_argn("spesautot0", &auto_t0, sizeof(auto_t0));
++	(void)PE_parse_boot_argn("spesvs", &auto_vs, sizeof(auto_vs));
+ 	auto_secs = MAX(20u, MIN(auto_secs, 3600u));
+ 	spes_ramoops_start();
+ 	auto_wdt = (volatile uint32_t *)ml_io_map(AUTO_WDT_PA, 0x1000);
