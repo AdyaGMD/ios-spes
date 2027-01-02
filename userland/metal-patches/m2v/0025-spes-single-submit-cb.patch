@@ -1,0 +1,267 @@
+spes: fold lead + work + finale (+ timestamps) into 1 primary VkCommandBuffer and 1 VkSubmitInfo
+
+Takes the timestamp slot when opening the batch's first primary CB so TOP_OF_PIPE reset/stamp,
+leading Barrier::everything(), Barrier::to_host(), and BOTTOM_OF_PIPE stamp all live inside the
+single primary CB. command_buffers_submitted drops from 3.0x -> 1.0x queue_submissions even on
+timed backboardd frames, with full fallback for wrapped interop, staged first-moves, and multi-batch CBs.
+
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+--- a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+@@ -371,6 +371,18 @@
+     /// A primary `VkCommandBuffer` kept open across consecutive encoders in the same batch
+     /// (`(owner_recorded_index, raw)`), ended at commit/event/semaphore/host-step/abandon.
+     pub(super) open_primary: Option<(usize, vk::CommandBuffer)>,
++    /// True when the current `open_primary` began with `Barrier::everything()` (covers `lead`).
++    pub(super) open_primary_lead: bool,
++    /// True when the current `open_primary` reset & wrote the start timestamp.
++    pub(super) open_primary_start_stamp: bool,
++    /// Owner index whose `raws[0]` already begins with `Barrier::everything()`.
++    pub(super) batch_lead_baked: Option<usize>,
++    /// Owner index whose `raws.last()` already ends with `Barrier::to_host()`.
++    pub(super) batch_finale_baked: Option<usize>,
++    /// True when `raws[0]` already reset the timestamp slot and wrote TOP_OF_PIPE.
++    pub(super) batch_start_stamp_baked: bool,
++    /// True when `raws.last()` already wrote BOTTOM_OF_PIPE to the timestamp slot.
++    pub(super) batch_end_stamp_baked: bool,
+     /// The encoders split at the event and binary semaphore waits and signals.
+     batches: Batches<Arc<EventShared>, vk::Semaphore>,
+     scheduled: VecDeque<Handler>,
+@@ -891,11 +903,75 @@
+     /// End any primary `VkCommandBuffer` kept open across consecutive encoders and attach it to
+     /// its owner recorded slot.
+     pub(super) fn flush_open_primary(&mut self, raw_dev: &ash::Device) -> Result<(), Error> {
++        self.flush_open_primary_inner(raw_dev, false)
++    }
++
++    /// Take the timestamp query slot early while opening the batch's first primary CB so both
++    /// timestamps can be recorded inside the same CB as the work (`m2v/0025`).
++    pub(super) fn take_timing_slot(&mut self, device: &Device) -> Option<(vk::QueryPool, u32)> {
++        if let Some(slot) = &self.times.slot {
++            return Some((slot.queries(), slot.first()));
++        }
++        let shared = device.shared();
++        let timing = &shared.timing;
++        if timing.clock().is_none() || timing.answers_from_host() {
++            return None;
++        }
++        // SAFETY: the device is live.
++        let slot = unsafe { timing.slot(shared.vk()) }?;
++        shared.counts.timestamp_slot_taken();
++        let info = (slot.queries(), slot.first());
++        self.times.slot = Some(slot);
++        self.times.pair = timing.pair();
++        Some(info)
++    }
++
++    pub(super) fn flush_open_primary_inner(
++        &mut self,
++        raw_dev: &ash::Device,
++        bake_finale: bool,
++    ) -> Result<(), Error> {
++        let had_lead = self.open_primary_lead;
++        let had_start = self.open_primary_start_stamp;
++        self.open_primary_lead = false;
++        self.open_primary_start_stamp = false;
+         if let Some((owner, raw)) = self.open_primary.take() {
++            let baked_fin =
++                bake_finale && !self.abandoned && self.batches.all().len() == 1;
++            let mut baked_end = false;
++            if baked_fin {
++                // SAFETY: `raw` is open outside any render pass and ends immediately below.
++                unsafe { crate::tracker::Barrier::to_host().record(raw_dev, raw) };
++                if had_start {
++                    if let Some(slot) = &self.times.slot {
++                        unsafe {
++                            raw_dev.cmd_write_timestamp(
++                                raw,
++                                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
++                                slot.queries(),
++                                slot.first() + 1,
++                            );
++                        }
++                        baked_end = true;
++                    }
++                }
++            }
+             // SAFETY: `raw` is open in this command buffer's pool and only this lock touches it.
+             unsafe { raw_dev.end_command_buffer(raw) }.map_err(vulkan)?;
+             if let Some(rec) = self.recorded.get_mut(owner) {
+                 rec.raws.push(raw);
++                if had_lead {
++                    self.batch_lead_baked = Some(owner);
++                }
++                if had_start {
++                    self.batch_start_stamp_baked = true;
++                }
++                if baked_fin {
++                    self.batch_finale_baked = Some(owner);
++                }
++                if baked_end {
++                    self.batch_end_stamp_baked = true;
++                }
+             }
+         }
+         Ok(())
+@@ -1181,6 +1257,12 @@
+                 pool: None,
+                 recorded: Vec::new(),
+                 open_primary: None,
++                open_primary_lead: false,
++                open_primary_start_stamp: false,
++                batch_lead_baked: None,
++                batch_finale_baked: None,
++                batch_start_stamp_baked: false,
++                batch_end_stamp_baked: false,
+                 batches: Batches::default(),
+                 scheduled: VecDeque::new(),
+                 submission: VecDeque::new(),
+@@ -1607,7 +1689,7 @@
+             if let Some(problem) = state.refusal() {
+                 return Err(invalid(call, problem));
+             }
+-            state.flush_open_primary(device.shared().vk())?;
++            state.flush_open_primary_inner(device.shared().vk(), true)?;
+             let ended = state.ended.len();
+             if let Some(problem) = failure.as_ref().and_then(|failure| failure.problem(ended)) {
+                 return Err(invalid(call, problem));
+@@ -2462,6 +2544,9 @@
+             state.times.stamped = Stamped::FromHost;
+             return;
+         }
++        if state.times.slot.is_some() {
++            return;
++        }
+         // SAFETY: the device is live.
+         match unsafe { timing.slot(shared.vk()) } {
+             Some(slot) => {
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -264,6 +264,26 @@
+                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+                 unsafe { device.begin_command_buffer(raw, &begin) }.map_err(vulkan)?;
+                 command_buffer.device().shared().counts.command_buffer_begun();
++                // spes: bake timestamp start + leading Barrier::everything() into the batch's
++                // first primary CB so submit.rs can skip the separate `lead` barrier CB even on
++                // timed backboardd frames.
++                if state.recorded.is_empty() {
++                    if let Some((queries, first)) = state.take_timing_slot(command_buffer.device())
++                    {
++                        unsafe {
++                            device.cmd_reset_query_pool(raw, queries, first, 2);
++                            device.cmd_write_timestamp(
++                                raw,
++                                vk::PipelineStageFlags::TOP_OF_PIPE,
++                                queries,
++                                first,
++                            );
++                        }
++                        state.open_primary_start_stamp = true;
++                    }
++                    unsafe { Barrier::everything().record(device, raw) };
++                    state.open_primary_lead = true;
++                }
+                 (raw, None)
+             }
+         } else {
+diff --git a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+--- a/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/submit.rs
+@@ -310,7 +310,15 @@
+             exit_barrier = last;
+             barriers = rest;
+         }
+-        let mut lead = Some(Barrier::after_completed());
++        let start_stamp_baked = index == 0 && state.batch_start_stamp_baked;
++        if start_stamp_baked {
++            let _ = start_stamp.take();
++        }
++        let lead_baked = index == 0
++            && state.batch_lead_baked == Some(start)
++            && entry.is_none()
++            && start_stamp.is_none();
++        let mut lead = (!lead_baked).then(Barrier::after_completed);
+         let mut work = Vec::with_capacity(2 * (end - start) + 1);
+         if entry.is_some() {
+             let globals: Vec<Barrier> = lead.take().into_iter().chain(entry_barrier).collect();
+@@ -325,6 +333,10 @@
+             if offset > 0 && rec.raws.is_empty() && rec.segments.is_empty() {
+                 continue;
+             }
++            if offset == 0 && lead_baked {
++                work.extend(&state.recorded[start + offset].raws);
++                continue;
++            }
+             let globals: Vec<Barrier> = lead.take().into_iter().chain(*barrier).collect();
+             if !globals.is_empty() {
+                 let stamps = Stamps {
+@@ -454,16 +466,29 @@
+         // batch before it on any `VkQueue` made its own writes visible to the host before its
+         // signals, and its signals follow every command submitted before them. A wait needs it:
+         // a wait orders the commands of its batch, and a signal follows those, not the wait.
++        let end_stamp_baked = last && state.batch_end_stamp_baked;
+         let stamps = Stamps {
+             start: start_stamp.take(),
+-            end: slot.filter(|_| last),
++            end: slot.filter(|_| last && !end_stamp_baked),
+         };
+-        let ends = !single
+-            || !order_semaphores.is_empty()
+-            || exit_barrier.is_some()
+-            || !exits.is_empty()
+-            || stamps.start.is_some()
+-            || stamps.end.is_some();
++        let fused_finale = last
++            && !single
++            && work.len() == 1
++            && lead.is_none()
++            && !first_work.has_staged()
++            && state.batch_finale_baked == Some(start)
++            && order_semaphores.is_empty()
++            && exit_barrier.is_none()
++            && exits.is_empty()
++            && stamps.start.is_none()
++            && stamps.end.is_none();
++        let ends = !fused_finale
++            && (!single
++                || !order_semaphores.is_empty()
++                || exit_barrier.is_some()
++                || !exits.is_empty()
++                || stamps.start.is_some()
++                || stamps.end.is_some());
+         let finale: Vec<vk::CommandBuffer> = match ends {
+             true => {
+                 let finale_barriers: Vec<Barrier> = exit_barrier
+@@ -489,11 +514,17 @@
+             .collect();
+         let mut work_timeline =
+             vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_values);
+-        let first = vk::SubmitInfo::default()
++        if fused_finale {
++            work_timeline = work_timeline.signal_semaphore_values(&signal_values);
++        }
++        let mut first = vk::SubmitInfo::default()
+             .wait_semaphores(&wait_semaphores)
+             .wait_dst_stage_mask(&wait_stages)
+             .command_buffers(&work)
+             .push_next(&mut work_timeline);
++        if fused_finale {
++            first = first.signal_semaphores(&signal_semaphores);
++        }
+         // The fence the last batch signals where the driver reads a command buffer's objects
+         // after its value, and every batch where the queue's failures are relayed
+         // (`device/relay.rs`): taken before the submission, given back if it fails. Elsewhere
+@@ -519,7 +550,11 @@
+             .signal_semaphores(&signal_semaphores)
+             .push_next(&mut end_timeline);
+         let infos = [first, second];
+-        let infos = &infos[usize::from(single)..];
++        let infos = if fused_finale {
++            &infos[..1]
++        } else {
++            &infos[usize::from(single)..]
++        };
+         let lead_buffers: Vec<vk::CommandBuffer> = lead.into_iter().collect();
+         let mut lead_timeline =
+             vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&lead_values);

@@ -1,0 +1,229 @@
+spes: evict dead views in Image::drop and pool transient Private 2D render-target images
+
+Fixes a latent bug where Image::drop destroyed VkImageViews without calling
+KeptCompatible::evict_framebuffers (leaking stale handles into the 256-slot FB cache).
+Pools up to 4 dropped Private 2D single-sample render-target VkImages + live VkImageViews
+per exact ImagePlan (24 total, <=16 MiB each) so vkCreateImage/vkCreateImageView/
+vkCreateFramebuffer/FirstMove clear are all skipped on transient bar/compositor passes.
+
+diff --git a/crates/metal2vulkan-runtime/src/device/mod.rs b/crates/metal2vulkan-runtime/src/device/mod.rs
+--- a/crates/metal2vulkan-runtime/src/device/mod.rs
++++ b/crates/metal2vulkan-runtime/src/device/mod.rs
+@@ -305,6 +305,8 @@
+     pub(super) attachmentless: Mutex<KeptPasses>,
+     /// The compatible passes it keeps, by shape (`render_target::shared_compatible_pass`).
+     pub(super) compatible_passes: Mutex<KeptCompatible>,
++    /// Reusable transient Private 2D render-target images and their live views (`m2v/0026`).
++    pub(super) private_images: Mutex<super::texture::PrivateImagePool>,
+     /// The caller's images that move between layouts, and the events' timeline semaphores
+     /// (`interop.rs`).
+     pub(super) interop: Interop,
+@@ -497,6 +499,7 @@
+         lock(&self.depth_copies).destroy(self.vk());
+         lock(&self.depth_stencil_resolves).destroy(self.vk());
+         lock(&self.attachmentless).destroy(self.vk());
++        lock(&self.private_images).drain_destroy(self);
+         lock(&self.compatible_passes).destroy(self.vk());
+         // What released variants left (`pipeline/kept.rs`).
+         lock(&self.kept).destroy(self);
+@@ -1276,6 +1279,7 @@
+             depth_stencil_resolves: Mutex::new(DepthStencilResolveObjects::default()),
+             attachmentless: Mutex::default(),
+             compatible_passes: Mutex::default(),
++            private_images: Mutex::default(),
+             interop: Interop::default(),
+             heap_keys: Default::default(),
+             rebinds: Default::default(),
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1106,6 +1106,56 @@
+             return;
+         };
+         let shared = self.device.shared();
++        let mut views_vec: Vec<(VkView, vk::ImageView)> = lock(&self.views).drain().collect();
++        let detached_is_none = lock(&self.detached).is_none();
++        let first_move_is_none = lock(&self.first_move).is_none();
++        let can_pool = image_pool_enabled()
++            && matches!(&self.owner, Owner::Runtime { shareable: false, .. })
++            && self.options.storage_mode().ok() == Some(StorageMode::Private)
++            && self.twin.is_none()
++            && self.decoded.is_none()
++            && self.form.plan().is_none()
++            && !self.linear
++            && !self.host_copies
++            && !self.staging_copies
++            && detached_is_none
++            && first_move_is_none
++            && is_poolable_plan(&self.plan);
++        if can_pool {
++            let owned_size = match &self.owner {
++                Owner::Runtime { placement, .. } => placement.size(),
++                _ => u64::MAX,
++            };
++            if owned_size <= PrivateImagePool::MAX_BYTES {
++                let prev = std::mem::replace(&mut self.owner, Owner::HeapTwin);
++                if let Owner::Runtime { placement, .. } = prev {
++                    let pooled = PooledImage {
++                        raw: self.raw.get(),
++                        placement,
++                        views: std::mem::take(&mut views_vec),
++                    };
++                    if let Some(rejected) =
++                        lock(&shared.private_images).give(self.plan.clone(), pooled)
++                    {
++                        let view_handles: Vec<vk::ImageView> =
++                            rejected.views.iter().map(|&(_, v)| v).collect();
++                        if !view_handles.is_empty() {
++                            lock(&shared.compatible_passes)
++                                .evict_framebuffers(&view_handles, shared.vk());
++                        }
++                        unsafe {
++                            for &v in &view_handles {
++                                release::object(shared.vk(), v);
++                            }
++                            release::object(shared.vk(), rejected.raw);
++                        }
++                        lock(&shared.memory).free(shared.vk(), &rejected.placement);
++                    }
++                    shared.fresh.forget(self.identity.key);
++                    return;
++                }
++            }
++        }
+         let (image, memory) = self.owner.releases();
+         // An image that took its storage form is in the form's memory: the memory it was made in
+         // goes with its first `VkImage`, which the switch's command buffer holds until it
+@@ -1120,8 +1170,12 @@
+             Some(detached) => detached.own,
+             None => Some(self.raw.get()),
+         };
++        let view_handles: Vec<vk::ImageView> = views_vec.iter().map(|&(_, v)| v).collect();
++        if !view_handles.is_empty() {
++            lock(&shared.compatible_passes).evict_framebuffers(&view_handles, shared.vk());
++        }
+         unsafe {
+-            for &view in lock(&self.views).values() {
++            for &view in &view_handles {
+                 release::object(shared.vk(), view);
+             }
+             if let Some(raw) = raw.filter(|_| image) {
+@@ -1183,9 +1237,78 @@
+         (waiting.as_ref())
+             .is_some_and(|first| first.rebindable)
+             .then_some(self.identity.key)
++    }
++}
++
++/// A dropped transient `Private` 2D render-target `VkImage` kept with its live views so
++/// `KeptCompatible::framebuffers` keeps hitting across frames (`m2v/0026`).
++pub(super) struct PooledImage {
++    raw: vk::Image,
++    placement: Placement,
++    views: Vec<(VkView, vk::ImageView)>,
++}
++
++/// Small per-device pool of reusable `Private` 2D render-target images (max 4 per exact
++/// `ImagePlan`, max 24 total, <= 16 MiB per image).
++#[derive(Default)]
++pub(super) struct PrivateImagePool {
++    entries: Vec<(ImagePlan, PooledImage)>,
++}
++
++impl PrivateImagePool {
++    const MAX_PER_PLAN: usize = 4;
++    const MAX_TOTAL: usize = 24;
++    const MAX_BYTES: u64 = 16 * 1024 * 1024;
++
++    fn take(&mut self, plan: &ImagePlan) -> Option<PooledImage> {
++        let idx = self.entries.iter().rposition(|(p, _)| p == plan)?;
++        Some(self.entries.swap_remove(idx).1)
+     }
++
++    fn give(&mut self, plan: ImagePlan, image: PooledImage) -> Option<PooledImage> {
++        let same = self.entries.iter().filter(|(p, _)| p == &plan).count();
++        if same >= Self::MAX_PER_PLAN || self.entries.len() >= Self::MAX_TOTAL {
++            return Some(image);
++        }
++        self.entries.push((plan, image));
++        None
++    }
++
++    pub(super) fn drain_destroy(&mut self, shared: &crate::device::DeviceShared) {
++        let entries = std::mem::take(&mut self.entries);
++        let raw_dev = shared.vk();
++        for (_, item) in entries {
++            let view_handles: Vec<vk::ImageView> = item.views.iter().map(|&(_, v)| v).collect();
++            if !view_handles.is_empty() {
++                lock(&shared.compatible_passes).evict_framebuffers(&view_handles, raw_dev);
++            }
++            unsafe {
++                for &v in &view_handles {
++                    release::object(raw_dev, v);
++                }
++                release::object(raw_dev, item.raw);
++            }
++            lock(&shared.memory).free(raw_dev, &item.placement);
++        }
++    }
+ }
+ 
++fn image_pool_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("SPES_IMAGE_POOL").as_deref() != Ok("0"))
++}
++
++fn is_poolable_plan(plan: &ImagePlan) -> bool {
++    plan.image_type == vk::ImageType::TYPE_2D.into()
++        && plan.levels == 1
++        && plan.layers == 1
++        && plan.samples == vk::SampleCountFlags::TYPE_1.into()
++        && plan.usage.intersects(
++            (vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
++                .into(),
++        )
++}
++
+ /// Who owns an image and its memory.
+ pub(super) enum Owner {
+     /// The runtime made the image and placed it in memory of its own; both go with it. `shareable`
+@@ -3159,7 +3276,38 @@
+         hazard: HazardTrackingMode,
+     ) -> Result<Image, Error> {
+         let identity = Identity::new(hazard, false);
+-        let held = descriptor.resource_options.storage_mode()? == StorageMode::Memoryless;
++        let storage = descriptor.resource_options.storage_mode()?;
++        let held = storage == StorageMode::Memoryless;
++        if storage == StorageMode::Private
++            && image_pool_enabled()
++            && is_poolable_plan(&plan)
++        {
++            if let Some(pooled) = lock(&self.shared().private_images).take(&plan) {
++                let views_map: HashMap<VkView, vk::ImageView> =
++                    pooled.views.into_iter().collect();
++                let image = Image {
++                    device: self.clone(),
++                    raw: Raw::new(pooled.raw),
++                    owner: Device::runtime_owner(pooled.placement, pooled.raw),
++                    plan,
++                    options: descriptor.resource_options,
++                    allow_gpu_optimized_contents: descriptor.allow_gpu_optimized_contents,
++                    identity,
++                    views: Mutex::new(views_map),
++                    twin: None,
++                    decoded: None,
++                    form: Default::default(),
++                    kept_outside: AtomicBool::new(false),
++                    detached: Mutex::new(None),
++                    first_move: Mutex::new(None),
++                    host_copies: false,
++                    linear: false,
++                    staging_copies: false,
++                    objects: ObjectsToken::default(),
++                };
++                return Ok(image);
++            }
++        }
+         self.new_image_starting(
+             plan,
+             layout,
