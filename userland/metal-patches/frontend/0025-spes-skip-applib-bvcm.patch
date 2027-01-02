@@ -1,0 +1,43 @@
+spes: SPES_BVCM_MODE=1 skips App Library PBGRAXm_BvcmA2Xhf / PBGRAXm_TcimBvcmA2Xhf_Isup c0:f vibrancy passes (backboardd-only, default 0 = off).
+
+--- a/flame/phone/metal2/NativeBridgeMetalFrontend.mm
++++ b/flame/phone/metal2/NativeBridgeMetalFrontend.mm
+@@ -978,6 +978,22 @@
+ static bool spesNoLuma() {
+  static const bool off=[]{const char *v=getenv("SPES_LUMA_BOOST");return !(v && *v=='1');}();
+  return off;
++}
++static int spesBvcmMode() {
++ static const int m=[]{const char *v=getenv("SPES_BVCM_MODE");return (v && !strcmp(getprogname(),"backboardd"))?atoi(v):0;}();
++ return m;
++}
++static bool spesIsAppLibBvcm(NBRenderPipeline *p) {
++ if(!p || !p.spesName)return false;
++ const char *s=p.spesName.UTF8String;
++ if(!s)return false;
++ if(!strncmp(s,"PBGRAXm_BvcmA2Xhf ",18) || !strncmp(s,"PBGRAXm_TcimBvcmA2Xhf_Isup ",27)) {
++  static std::atomic<uint64_t> n{0};
++  const uint64_t k=++n;
++  if(k<=4 || k%500==0)NBLOG(@"native-metal: spes bvcm skipped %llu (%s)",(unsigned long long)k,s);
++  return true;
++ }
++ return false;
+ }
+ @interface NBRenderEncoder : NBEncoder {
+  @public
+@@ -1736,6 +1752,7 @@
+  gDraws++;self.commandBuffer->encodedWork.draws++;
+  if(![self drawAllowed])return;
+  if(_pipeline.spesLuma && spesNoLuma())return;
++ if(spesBvcmMode()==1 && spesIsAppLibBvcm(_pipeline))return;
+  [self spesSum:SpesDraw{t,s,n,nil,MTLIndexTypeUInt16,0,0}];
+  if([self spesWall:SpesDraw{t,s,n,nil,MTLIndexTypeUInt16,0,0} instances:b?0:i])return;
+  if([self spesHold:SpesDraw{t,s,n,nil,MTLIndexTypeUInt16,0,0} instances:b?0:i])return;
+@@ -1765,6 +1782,7 @@
+  [self.commandBuffer.resourceOwners addObject:b];
+  if(![self drawAllowed])return;
+  if(_pipeline.spesLuma && spesNoLuma())return;
++ if(spesBvcmMode()==1 && spesIsAppLibBvcm(_pipeline))return;
+  [self spesSum:SpesDraw{t,0,n,(NBBuffer *)b,k,o,v}];
+  if([self spesWall:SpesDraw{t,0,n,(NBBuffer *)b,k,o,v} instances:bi?0:i])return;
+  if([self spesHold:SpesDraw{t,0,n,(NBBuffer *)b,k,o,v} instances:bi?0:i])return;
